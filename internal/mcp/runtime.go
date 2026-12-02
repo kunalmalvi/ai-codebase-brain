@@ -25,7 +25,6 @@ var (
 	runtimeReady     bool
 	idx              *indexer.Indexer
 	sessMgr          *session.SessionManager
-	tokenOptimizer   *token.TokenOptimizer
 	codeCompressor   *token.CodeCompressor
 	monorepoDetector *monorepo.MonorepoDetector
 	gitAnalyzer      *git.GitAnalyzer
@@ -92,7 +91,6 @@ func Initialize(cfgInput *config.Config) error {
 	sessMgr = newSessions
 	projectIndex = newProjectIndex
 	gitAnalyzer = newGitAnalyzer
-	tokenOptimizer = token.NewTokenOptimizer(true)
 	codeCompressor = token.NewCodeCompressor()
 	monorepoDetector = monorepo.NewMonorepoDetector()
 	semanticSearch = smartsearch.NewSemanticSearch()

@@ -198,6 +198,27 @@ func (g *Graph) GetNodes() []*Node {
 	return result
 }
 
+func (g *Graph) GetNodesLimited(limit int) []*Node {
+	if limit <= 0 {
+		return []*Node{}
+	}
+	g.mu.RLock()
+	defer g.mu.RUnlock()
+	names := make([]string, 0, len(g.fileNodes))
+	for name := range g.fileNodes {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	if len(names) > limit {
+		names = names[:limit]
+	}
+	result := make([]*Node, 0, len(names))
+	for _, name := range names {
+		result = append(result, cloneNode(g.fileNodes[name]))
+	}
+	return result
+}
+
 func (g *Graph) NodeCount() int {
 	g.mu.RLock()
 	defer g.mu.RUnlock()

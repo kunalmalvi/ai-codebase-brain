@@ -9,7 +9,7 @@ AI Codebase Brain is a [Model Context Protocol (MCP)](https://modelcontextprotoc
 - **Project Intelligence** - Dependency graphs, file relationships, codebase mapping
 - **Context Management** - Session persistence, conversation history, smart context selection
 - **Git Integration** - Commit history, file blame, diff analysis
-- **Token Optimization** - Compression, deduplication, efficient context sizing
+- **Token Optimization** - Compression and strict token budgeting
 - **Monorepo Support** - Multi-package project detection and navigation
 
 ## Features
@@ -81,7 +81,7 @@ See [SETUP.md](SETUP.md) for detailed configuration for each AI coder.
 | Tool | Description |
 |------|-------------|
 | `estimate_tokens` | Estimate token count |
-| `optimize_context` | Compress and deduplicate |
+| `optimize_context` | Compress text and enforce a token budget |
 | `get_token_stats` | Get token usage statistics |
 
 ### Monorepo Support

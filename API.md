@@ -215,7 +215,7 @@ Estimated tokens: 12 (characters: 45)
 
 ### optimize_context
 
-Optimize context by deduplicating and compressing.
+Compress text and enforce a strict token budget.
 
 **Parameters:**
 | Name | Type | Required | Description |

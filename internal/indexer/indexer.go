@@ -161,7 +161,7 @@ func (i *Indexer) Index(root string) (int, error) {
 	}
 	logger.Info("discovered %d indexable files", len(files))
 
-	processed := i.processFiles(files)
+	processed := i.processFiles(resolvedRoot, files)
 	newGraph := graph.NewGraph()
 	newCache := make(map[string]*cacheEntry)
 	snapshots := make([]graph.FileSnapshot, 0, len(processed))
@@ -220,7 +220,7 @@ func (i *Indexer) Index(root string) (int, error) {
 	return indexedCount, nil
 }
 
-func (i *Indexer) processFiles(files []string) []processedFile {
+func (i *Indexer) processFiles(root string, files []string) []processedFile {
 	workerCount := i.workers
 	if workerCount > len(files) {
 		workerCount = len(files)
@@ -238,7 +238,7 @@ func (i *Indexer) processFiles(files []string) []processedFile {
 		go func() {
 			defer wg.Done()
 			for file := range jobs {
-				results <- i.processFile(file)
+				results <- i.processFile(root, file)
 			}
 		}()
 	}
@@ -262,7 +262,7 @@ func (i *Indexer) processFiles(files []string) []processedFile {
 	return processed
 }
 
-func (i *Indexer) processFile(file string) processedFile {
+func (i *Indexer) processFile(root, file string) processedFile {
 	item := processedFile{absolutePath: file}
 	language := detectLanguage(file)
 	p, ok := i.parsers[language]
@@ -303,7 +303,6 @@ func (i *Indexer) processFile(file string) processedFile {
 	content := string(contentBytes)
 	digest := sha256.Sum256(contentBytes)
 	hash := hex.EncodeToString(digest[:])
-	root := i.Root()
 	relativePath, err := filepath.Rel(root, file)
 	if err != nil {
 		item.err = err
@@ -409,15 +408,13 @@ func (i *Indexer) SearchTerms(terms []string, filePath string, limit int) []Sear
 		score := 0
 		firstLine := 0
 		match := ""
-		lowerPath := strings.ToLower(file.Path)
-		lowerContent := strings.ToLower(file.Content)
 		for _, term := range cleanTerms {
 			termScore := 0
-			if strings.Contains(lowerPath, term) {
+			if containsTerm(file.Path, term) {
 				termScore += 20
 			}
 			for _, symbol := range file.Symbols {
-				if strings.Contains(strings.ToLower(symbol.Name), term) {
+				if containsTerm(symbol.Name, term) {
 					termScore += 30
 					if firstLine == 0 {
 						firstLine = symbol.Location.Line
@@ -425,7 +422,7 @@ func (i *Indexer) SearchTerms(terms []string, filePath string, limit int) []Sear
 					}
 				}
 			}
-			if index := strings.Index(lowerContent, term); index >= 0 {
+			if index := indexTerm(file.Content, term); index >= 0 {
 				termScore += 10
 				if firstLine == 0 {
 					line, snippet := lineAtOffset(file.Content, index)
@@ -514,11 +511,8 @@ func (i *Indexer) GetGraphOverview(limit int) []*graph.Node {
 		return []*graph.Node{}
 	}
 	i.mu.RLock()
-	nodes := i.projGraph.GetNodes()
+	nodes := i.projGraph.GetNodesLimited(limit)
 	i.mu.RUnlock()
-	if len(nodes) > limit {
-		nodes = nodes[:limit]
-	}
 	return nodes
 }
 
@@ -628,7 +622,6 @@ func (i *Indexer) UpdateFiles(paths []string) error {
 	for _, filePath := range paths {
 		absolute, err := i.absolutePath(filePath)
 		if err != nil {
-			errs = append(errs, err)
 			continue
 		}
 		info, err := os.Stat(absolute)
@@ -643,7 +636,7 @@ func (i *Indexer) UpdateFiles(paths []string) error {
 		if info.IsDir() {
 			continue
 		}
-		item := i.processFile(absolute)
+		item := i.processFile(root, absolute)
 		if item.err != nil {
 			errs = append(errs, item.err)
 			continue
@@ -701,7 +694,7 @@ func (i *Indexer) RemovePrefix(filePath string) error {
 	}
 	absolute, err := i.absolutePath(filePath)
 	if err != nil {
-		return err
+		return nil
 	}
 	root := i.Root()
 	rel, err := filepath.Rel(root, absolute)
@@ -709,13 +702,17 @@ func (i *Indexer) RemovePrefix(filePath string) error {
 		return err
 	}
 	rel = filepath.ToSlash(rel)
+	matchAll := rel == "."
 	prefix := strings.TrimSuffix(rel, "/") + "/"
+	if matchAll {
+		prefix = ""
+	}
 
 	i.mu.Lock()
 	snapshot := i.projGraph.Snapshot()
 	removed := false
 	for _, file := range snapshot.Files {
-		if file.Path == rel || strings.HasPrefix(file.Path, prefix) {
+		if matchAll || file.Path == rel || strings.HasPrefix(file.Path, prefix) {
 			i.projGraph.RemoveFile(file.Path)
 			removed = true
 		}
@@ -724,7 +721,7 @@ func (i *Indexer) RemovePrefix(filePath string) error {
 		cachedRel, err := filepath.Rel(root, cachedPath)
 		if err == nil {
 			cachedRel = filepath.ToSlash(cachedRel)
-			if cachedRel == rel || strings.HasPrefix(cachedRel, prefix) {
+			if matchAll || cachedRel == rel || strings.HasPrefix(cachedRel, prefix) {
 				delete(i.cache, cachedPath)
 			}
 		}
@@ -1006,6 +1003,61 @@ func sortSearchResults(results []SearchResult) {
 	})
 }
 
+func containsTerm(text, term string) bool {
+	return indexTerm(text, term) >= 0
+}
+
+// indexTerm finds a term on a word boundary. It also recognizes camelCase
+// boundaries, so "auth" matches authMiddleware but not author.
+func indexTerm(text, term string) int {
+	if term == "" || text == "" {
+		return -1
+	}
+	if !isSimpleTerm(term) {
+		return strings.Index(strings.ToLower(text), strings.ToLower(term))
+	}
+	lowerText := strings.ToLower(text)
+	lowerTerm := strings.ToLower(term)
+	for offset := 0; offset <= len(lowerText)-len(lowerTerm); {
+		index := strings.Index(lowerText[offset:], lowerTerm)
+		if index < 0 {
+			return -1
+		}
+		start := offset + index
+		end := start + len(lowerTerm)
+		beforeOK := start == 0 || !isAlphaNumeric(text[start-1])
+		afterOK := end == len(text) || !isAlphaNumeric(text[end])
+		if start > 0 && isUpper(text[start]) && isUpper(text[start-1]) {
+			beforeOK = true
+		}
+		if end < len(text) && isUpper(text[end]) && (start == 0 || !isAlphaNumeric(text[start-1])) {
+			afterOK = true
+		}
+		if beforeOK && afterOK {
+			return start
+		}
+		offset = start + 1
+	}
+	return -1
+}
+
+func isSimpleTerm(term string) bool {
+	for index := 0; index < len(term); index++ {
+		if !isAlphaNumeric(term[index]) {
+			return false
+		}
+	}
+	return true
+}
+
+func isAlphaNumeric(char byte) bool {
+	return char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9'
+}
+
+func isUpper(char byte) bool {
+	return char >= 'A' && char <= 'Z'
+}
+
 func lineAtOffset(content string, offset int) (int, string) {
 	if offset < 0 || offset > len(content) {
 		return 0, ""
@@ -1167,7 +1219,7 @@ func (r *importResolver) resolveOne(from, language, imported string) []string {
 			return r.candidates(path.Join(baseDir, remainder))
 		}
 		return r.candidates(strings.ReplaceAll(imported, ".", "/"))
-	case "rust":
+	case "rs":
 		switch {
 		case strings.HasPrefix(imported, "crate::"):
 			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "crate::"), "::", "/")

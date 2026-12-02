@@ -464,10 +464,7 @@ func handleSemanticSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 
 	semantic, _, _, _ := getSmartSearch()
 	concepts := semantic.SearchByConcept(query)
-	terms := strings.Fields(strings.ToLower(query))
-	for _, concept := range concepts {
-		terms = append(terms, semantic.GetKeywords(concept)...)
-	}
+	terms := semantic.QueryTerms(query, concepts)
 	results := getIndexer().SearchTerms(terms, absolute, 10)
 	if len(results) == 0 {
 		results = getIndexer().SearchScoped(query, absolute, 10)

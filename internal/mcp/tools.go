@@ -125,7 +125,7 @@ func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 	)
 
 	optimizeContextTool := mcp.NewTool("optimize_context",
-		mcp.WithDescription("Optimize context by deduplicating and compressing"),
+		mcp.WithDescription("Compress text and enforce a strict token budget"),
 		mcp.WithString("text",
 			mcp.Required(),
 			mcp.Description("Text to optimize"),

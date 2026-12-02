@@ -199,6 +199,38 @@ func (s *SemanticSearch) GetKeywords(conceptName string) []string {
 	return []string{}
 }
 
+// QueryTerms expands matched concepts into concrete search terms. When no
+// concept matches, it falls back to meaningful words from the query.
+func (s *SemanticSearch) QueryTerms(query string, concepts []string) []string {
+	seen := make(map[string]bool)
+	terms := make([]string, 0)
+	add := func(term string) {
+		term = strings.ToLower(strings.TrimSpace(term))
+		if len(term) < 2 || seen[term] {
+			return
+		}
+		seen[term] = true
+		terms = append(terms, term)
+	}
+	if len(concepts) == 0 {
+		words := make([]string, 0, len(meaningfulWords(query)))
+		for word := range meaningfulWords(query) {
+			words = append(words, word)
+		}
+		sort.Strings(words)
+		for _, word := range words {
+			add(word)
+		}
+		return terms
+	}
+	for _, concept := range concepts {
+		for _, keyword := range s.GetKeywords(concept) {
+			add(keyword)
+		}
+	}
+	return terms
+}
+
 func (s *SemanticSearch) GetRelatedConcepts(conceptName string) []string {
 	for _, concept := range s.concepts {
 		if concept.Name == conceptName {
