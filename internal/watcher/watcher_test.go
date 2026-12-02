@@ -6,8 +6,8 @@ import (
 	"testing"
 	"time"
 
-	"github.com/codebase-brain/internal/indexer"
-	"github.com/codebase-brain/internal/storage"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/storage"
 )
 
 func waitFor(t *testing.T, what string, condition func() bool) {

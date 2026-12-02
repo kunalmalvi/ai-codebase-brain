@@ -10,7 +10,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/codebase-brain/internal/storage"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/storage"
 )
 
 func writeFile(t *testing.T, root, rel, content string) {
@@ -446,7 +446,8 @@ func TestResolvePath(t *testing.T) {
 			t.Fatalf("ResolvePath(%q) = %q, %v; want %q", input, got, err, want)
 		}
 	}
-	for _, bad := range []string{"../escape.go", "/etc/passwd", ""} {
+	outside := filepath.Join(t.TempDir(), "elsewhere.go")
+	for _, bad := range []string{"../escape.go", outside, ""} {
 		if _, err := idx.ResolvePath(bad); err == nil {
 			t.Fatalf("ResolvePath(%q) must fail", bad)
 		}

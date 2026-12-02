@@ -1,1 +1,1 @@
-github.com/codebase-brain
+github.com/kunalmalvi/ai-codebase-brain

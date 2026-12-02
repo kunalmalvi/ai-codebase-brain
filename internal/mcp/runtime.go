@@ -8,15 +8,15 @@ import (
 	"sync"
 	"time"
 
-	"github.com/codebase-brain/internal/config"
-	"github.com/codebase-brain/internal/git"
-	"github.com/codebase-brain/internal/indexer"
-	"github.com/codebase-brain/internal/logger"
-	"github.com/codebase-brain/internal/monorepo"
-	"github.com/codebase-brain/internal/project"
-	"github.com/codebase-brain/internal/session"
-	"github.com/codebase-brain/internal/smartsearch"
-	"github.com/codebase-brain/internal/token"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/git"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/monorepo"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/project"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/session"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/smartsearch"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/token"
 )
 
 const maxToolFileBytes = 5 << 20

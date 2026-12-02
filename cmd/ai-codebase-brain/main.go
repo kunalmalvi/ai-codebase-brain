@@ -11,10 +11,10 @@ import (
 	"os"
 	"strings"
 
-	"github.com/codebase-brain/internal/config"
-	"github.com/codebase-brain/internal/logger"
-	"github.com/codebase-brain/internal/mcp"
-	"github.com/codebase-brain/internal/watcher"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/mcp"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/watcher"
 	"github.com/mark3labs/mcp-go/server"
 )
 

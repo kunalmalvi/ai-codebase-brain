@@ -4,7 +4,7 @@ package storage
 import (
 	"sync"
 
-	"github.com/codebase-brain/internal/graph"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
 )
 
 type Storage interface {

@@ -23,11 +23,11 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/codebase-brain/internal/config"
-	"github.com/codebase-brain/internal/graph"
-	"github.com/codebase-brain/internal/logger"
-	"github.com/codebase-brain/internal/parser"
-	"github.com/codebase-brain/internal/storage"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/parser"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/storage"
 )
 
 const (

@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/codebase-brain/internal/indexer"
-	"github.com/codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
 	"github.com/fsnotify/fsnotify"
 )
 

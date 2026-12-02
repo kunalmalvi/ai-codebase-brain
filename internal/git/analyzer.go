@@ -371,8 +371,12 @@ func safeRepoPath(filePath string) (string, error) {
 	if filePath == "" {
 		return "", fmt.Errorf("file path is required")
 	}
-	if filepath.IsAbs(filePath) {
+	// Reject rooted paths on every OS ("/etc" is not absolute on Windows).
+	if filepath.IsAbs(filePath) || strings.HasPrefix(filePath, "/") || strings.HasPrefix(filePath, `\`) || filepath.VolumeName(filePath) != "" {
 		return "", fmt.Errorf("file path must be relative to the repository")
+	}
+	if strings.HasPrefix(filePath, "-") {
+		return "", fmt.Errorf("file path must not start with '-'")
 	}
 	cleaned := filepath.Clean(filePath)
 	if cleaned == ".." || strings.HasPrefix(cleaned, ".."+string(filepath.Separator)) {

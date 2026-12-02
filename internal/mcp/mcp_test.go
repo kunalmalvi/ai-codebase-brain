@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/codebase-brain/internal/config"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
 	mcpapi "github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
