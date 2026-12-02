@@ -1,12 +1,18 @@
 package session
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
+	"strings"
 	"sync"
 	"time"
+
+	"github.com/codebase-brain/internal/logger"
 )
 
 type Message struct {
@@ -16,11 +22,11 @@ type Message struct {
 }
 
 type Session struct {
-	ID        string    `json:"id"`
-	ProjectID string    `json:"project_id"`
-	Messages  []Message `json:"messages"`
-	CreatedAt time.Time `json:"created_at"`
-	UpdatedAt time.Time `json:"updated_at"`
+	ID        string                 `json:"id"`
+	ProjectID string                 `json:"project_id"`
+	Messages  []Message              `json:"messages"`
+	CreatedAt time.Time              `json:"created_at"`
+	UpdatedAt time.Time              `json:"updated_at"`
 	Metadata  map[string]interface{} `json:"metadata"`
 }
 
@@ -32,7 +38,7 @@ type SessionManager struct {
 
 func NewSessionManager(projectPath string) (*SessionManager, error) {
 	storageDir := filepath.Join(projectPath, ".ai-coder-context", "sessions")
-	if err := os.MkdirAll(storageDir, 0755); err != nil {
+	if err := os.MkdirAll(storageDir, 0o700); err != nil {
 		return nil, fmt.Errorf("failed to create sessions dir: %w", err)
 	}
 
@@ -40,34 +46,58 @@ func NewSessionManager(projectPath string) (*SessionManager, error) {
 		sessions: make(map[string]*Session),
 		storage:  storageDir,
 	}
-
-	// Load existing sessions
 	mgr.loadSessions()
 	return mgr, nil
 }
 
-func (m *SessionManager) CreateSession(projectID string) *Session {
+func (m *SessionManager) CreateSession(projectID string) (*Session, error) {
+	projectID = strings.TrimSpace(projectID)
+	if projectID == "" {
+		projectID = "default"
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
-	session := &Session{
-		ID:        generateID(),
-		ProjectID: projectID,
-		Messages:  []Message{},
-		CreatedAt: time.Now(),
-		UpdatedAt: time.Now(),
-		Metadata:  make(map[string]interface{}),
+	var id string
+	for attempts := 0; attempts < 10; attempts++ {
+		candidate, err := generateID()
+		if err != nil {
+			return nil, fmt.Errorf("failed to generate session id: %w", err)
+		}
+		if _, exists := m.sessions[candidate]; !exists {
+			id = candidate
+			break
+		}
+	}
+	if id == "" {
+		return nil, fmt.Errorf("failed to allocate a unique session id")
 	}
 
-	m.sessions[session.ID] = session
-	return session
+	now := time.Now().UTC()
+	session := &Session{
+		ID:        id,
+		ProjectID: projectID,
+		Messages:  []Message{},
+		CreatedAt: now,
+		UpdatedAt: now,
+		Metadata:  make(map[string]interface{}),
+	}
+	if err := m.saveSession(session); err != nil {
+		return nil, fmt.Errorf("failed to persist new session: %w", err)
+	}
+	m.sessions[id] = session
+	return cloneSession(session), nil
 }
 
 func (m *SessionManager) GetSession(id string) (*Session, bool) {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	s, ok := m.sessions[id]
-	return s, ok
+	session, ok := m.sessions[id]
+	if !ok {
+		return nil, false
+	}
+	return cloneSession(session), true
 }
 
 func (m *SessionManager) AddMessage(sessionID, role, content string) error {
@@ -79,62 +109,104 @@ func (m *SessionManager) AddMessage(sessionID, role, content string) error {
 		return fmt.Errorf("session not found: %s", sessionID)
 	}
 
-	session.Messages = append(session.Messages, Message{
+	updated := cloneSession(session)
+	updated.Messages = append(updated.Messages, Message{
 		Role:    role,
 		Content: content,
-		Time:    time.Now(),
+		Time:    time.Now().UTC(),
 	})
-	session.UpdatedAt = time.Now()
-
-	return m.saveSession(session)
+	updated.UpdatedAt = time.Now().UTC()
+	if err := m.saveSession(updated); err != nil {
+		return err
+	}
+	m.sessions[sessionID] = updated
+	return nil
 }
 
 func (m *SessionManager) GetMessages(sessionID string) []Message {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-
-	if session, ok := m.sessions[sessionID]; ok {
-		return session.Messages
+	session, ok := m.sessions[sessionID]
+	if !ok {
+		return []Message{}
 	}
-	return []Message{}
+	messages := make([]Message, len(session.Messages))
+	copy(messages, session.Messages)
+	return messages
 }
 
 func (m *SessionManager) ListSessions() []*Session {
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-
 	result := make([]*Session, 0, len(m.sessions))
-	for _, s := range m.sessions {
-		result = append(result, s)
+	for _, session := range m.sessions {
+		result = append(result, cloneSession(session))
 	}
+	sortSessions(result)
+	return result
+}
+
+func (m *SessionManager) ListSessionsByProject(projectID string) []*Session {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	result := make([]*Session, 0)
+	for _, session := range m.sessions {
+		if session.ProjectID == projectID {
+			result = append(result, cloneSession(session))
+		}
+	}
+	sortSessions(result)
 	return result
 }
 
 func (m *SessionManager) DeleteSession(id string) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-
 	if _, ok := m.sessions[id]; !ok {
 		return fmt.Errorf("session not found: %s", id)
 	}
-
+	if !validSessionID(id) {
+		return fmt.Errorf("invalid session id")
+	}
+	if err := os.Remove(filepath.Join(m.storage, id+".json")); err != nil && !os.IsNotExist(err) {
+		return fmt.Errorf("failed to delete session file: %w", err)
+	}
 	delete(m.sessions, id)
-
-	// Also delete the file
-	filePath := filepath.Join(m.storage, id+".json")
-	os.Remove(filePath)
-
 	return nil
 }
 
-func (m *SessionManager) saveSession(s *Session) error {
-	data, err := json.MarshalIndent(s, "", "  ")
+func (m *SessionManager) saveSession(session *Session) error {
+	if !validSessionID(session.ID) {
+		return fmt.Errorf("invalid session id")
+	}
+	data, err := json.MarshalIndent(session, "", "  ")
 	if err != nil {
 		return err
 	}
+	filePath := filepath.Join(m.storage, session.ID+".json")
+	temp, err := os.CreateTemp(m.storage, ".session-*.tmp")
+	if err != nil {
+		return err
+	}
+	tempName := temp.Name()
+	defer os.Remove(tempName)
 
-	filePath := filepath.Join(m.storage, s.ID+".json")
-	return os.WriteFile(filePath, data, 0644)
+	if err := temp.Chmod(0o600); err != nil {
+		temp.Close()
+		return err
+	}
+	if _, err := temp.Write(data); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Sync(); err != nil {
+		temp.Close()
+		return err
+	}
+	if err := temp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tempName, filePath)
 }
 
 func (m *SessionManager) loadSessions() {
@@ -142,35 +214,74 @@ func (m *SessionManager) loadSessions() {
 	if err != nil {
 		return
 	}
-
 	for _, entry := range entries {
-		if filepath.Ext(entry.Name()) != ".json" {
+		if entry.IsDir() || filepath.Ext(entry.Name()) != ".json" {
 			continue
 		}
-
 		data, err := os.ReadFile(filepath.Join(m.storage, entry.Name()))
 		if err != nil {
+			logger.Warn("failed to read session %s: %v", entry.Name(), err)
 			continue
 		}
-
 		var session Session
 		if err := json.Unmarshal(data, &session); err != nil {
+			logger.Warn("failed to decode session %s: %v", entry.Name(), err)
 			continue
 		}
-
+		expectedID := strings.TrimSuffix(entry.Name(), ".json")
+		if session.ID == "" || session.ID != expectedID || !validSessionID(session.ID) {
+			logger.Warn("ignoring session with invalid id in %s", entry.Name())
+			continue
+		}
+		if session.Metadata == nil {
+			session.Metadata = make(map[string]interface{})
+		}
+		if session.Messages == nil {
+			session.Messages = []Message{}
+		}
 		m.sessions[session.ID] = &session
 	}
 }
 
-func generateID() string {
-	return fmt.Sprintf("%d-%s", time.Now().Unix(), randomString(8))
+func generateID() (string, error) {
+	random := make([]byte, 12)
+	if _, err := rand.Read(random); err != nil {
+		return "", err
+	}
+	return fmt.Sprintf("%d-%s", time.Now().Unix(), hex.EncodeToString(random)), nil
 }
 
-func randomString(n int) string {
-	const letters = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
-	b := make([]byte, n)
-	for i := range b {
-		b[i] = letters[time.Now().UnixNano()%int64(len(letters))]
+func validSessionID(id string) bool {
+	if id == "" || len(id) > 128 || filepath.Base(id) != id {
+		return false
 	}
-	return string(b)
+	for _, r := range id {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
+			continue
+		}
+		return false
+	}
+	return true
+}
+
+func cloneSession(session *Session) *Session {
+	if session == nil {
+		return nil
+	}
+	clone := *session
+	clone.Messages = append([]Message(nil), session.Messages...)
+	clone.Metadata = make(map[string]interface{}, len(session.Metadata))
+	for key, value := range session.Metadata {
+		clone.Metadata[key] = value
+	}
+	return &clone
+}
+
+func sortSessions(sessions []*Session) {
+	sort.Slice(sessions, func(i, j int) bool {
+		if !sessions[i].UpdatedAt.Equal(sessions[j].UpdatedAt) {
+			return sessions[i].UpdatedAt.After(sessions[j].UpdatedAt)
+		}
+		return sessions[i].ID < sessions[j].ID
+	})
 }

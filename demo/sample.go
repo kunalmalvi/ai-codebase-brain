@@ -3,22 +3,21 @@ package main
 import (
 	"fmt"
 	"os"
-	"strings"
 )
 
-var apiKey = "sk-1234567890abcdefghijklmnop" 
+var apiKey = "sk-1234567890abcdefghijklmnop"
 
 func main() {
 	fmt.Println("Starting application...")
-	
+
 	result := processData("test.txt")
 	if result != nil {
 		fmt.Println("Error:", result)
 	}
-	
+
 	// TODO: implement error handling
 	// FIXME: optimize performance
-	
+
 	processUserRequest()
 }
 
@@ -27,12 +26,12 @@ func processData(filename string) error {
 	if err != nil {
 		return err
 	}
-	
+
 	// Empty catch - error swallowed
 	if len(data) > 0 {
 		fmt.Println(string(data))
 	}
-	
+
 	return nil
 }
 

@@ -1,39 +1,220 @@
 package watcher
 
 import (
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
 	"github.com/codebase-brain/internal/indexer"
+	"github.com/codebase-brain/internal/logger"
 	"github.com/fsnotify/fsnotify"
 )
+
+const debounceInterval = 300 * time.Millisecond
 
 type FileWatcher struct {
 	indexer *indexer.Indexer
 	watcher *fsnotify.Watcher
+
+	mu        sync.Mutex
+	started   bool
+	closed    bool
+	done      chan struct{}
+	wg        sync.WaitGroup
+	closeOnce sync.Once
 }
 
 func NewFileWatcher(idx *indexer.Indexer) (*FileWatcher, error) {
+	if idx == nil {
+		return nil, os.ErrInvalid
+	}
 	watcher, err := fsnotify.NewWatcher()
 	if err != nil {
 		return nil, err
 	}
-
 	return &FileWatcher{
 		indexer: idx,
 		watcher: watcher,
+		done:    make(chan struct{}),
 	}, nil
 }
 
 func (w *FileWatcher) Start(root string) error {
-	return w.watcher.Add(root)
+	w.mu.Lock()
+	if w.started {
+		w.mu.Unlock()
+		return nil
+	}
+	if w.closed {
+		w.mu.Unlock()
+		return os.ErrClosed
+	}
+	w.started = true
+	w.mu.Unlock()
+
+	absoluteRoot, err := filepath.Abs(root)
+	if err != nil {
+		return err
+	}
+	if err := w.addTree(absoluteRoot); err != nil {
+		return err
+	}
+	w.wg.Add(1)
+	go w.run()
+	logger.Info("file watcher started for %s", absoluteRoot)
+	return nil
 }
 
 func (w *FileWatcher) OnChange(event fsnotify.Event) {
-	if event.Has(fsnotify.Write) || event.Has(fsnotify.Create) {
-		w.indexer.Index(event.Name)
-	}
-	if event.Has(fsnotify.Remove) {
-	}
+	w.processBatch(map[string]fsnotify.Op{event.Name: event.Op})
 }
 
 func (w *FileWatcher) Close() error {
-	return w.watcher.Close()
+	var err error
+	w.closeOnce.Do(func() {
+		w.mu.Lock()
+		w.closed = true
+		close(w.done)
+		w.mu.Unlock()
+		err = w.watcher.Close()
+		w.wg.Wait()
+	})
+	return err
+}
+
+func (w *FileWatcher) run() {
+	defer w.wg.Done()
+	pending := make(map[string]fsnotify.Op)
+	var timer *time.Timer
+	var timerChannel <-chan time.Time
+
+	flush := func() {
+		if len(pending) > 0 {
+			w.processBatch(pending)
+			pending = make(map[string]fsnotify.Op)
+		}
+		timerChannel = nil
+	}
+
+	for {
+		select {
+		case <-w.done:
+			if timer != nil {
+				timer.Stop()
+			}
+			return
+		case event, ok := <-w.watcher.Events:
+			if !ok {
+				return
+			}
+			if event.Op&fsnotify.Chmod != 0 && event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
+				continue
+			}
+			if shouldIgnore(event.Name) {
+				continue
+			}
+			if event.Has(fsnotify.Create) {
+				if info, err := os.Stat(event.Name); err == nil && info.IsDir() {
+					if err := w.addTree(event.Name); err != nil {
+						logger.Warn("failed to watch new directory %s: %v", event.Name, err)
+					}
+					_ = filepath.WalkDir(event.Name, func(filePath string, entry fs.DirEntry, err error) error {
+						if err == nil && entry != nil && entry.Type().IsRegular() && isIndexable(filePath) {
+							pending[filePath] = fsnotify.Create
+						}
+						return nil
+					})
+				}
+			}
+			pending[event.Name] = event.Op
+			if timer == nil {
+				timer = time.NewTimer(debounceInterval)
+			} else {
+				if !timer.Stop() {
+					select {
+					case <-timer.C:
+					default:
+					}
+				}
+				timer.Reset(debounceInterval)
+			}
+			timerChannel = timer.C
+		case <-timerChannel:
+			flush()
+		case err, ok := <-w.watcher.Errors:
+			if !ok {
+				return
+			}
+			logger.Warn("file watcher error: %v", err)
+		}
+	}
+}
+
+func (w *FileWatcher) processBatch(batch map[string]fsnotify.Op) {
+	changed := make([]string, 0)
+	removed := make([]string, 0)
+
+	for filePath, op := range batch {
+		if op&(fsnotify.Remove|fsnotify.Rename) != 0 {
+			if _, err := os.Stat(filePath); os.IsNotExist(err) {
+				removed = append(removed, filePath)
+				continue
+			}
+		}
+		if op&(fsnotify.Create|fsnotify.Write) != 0 {
+			if info, err := os.Stat(filePath); err == nil && info.Mode().IsRegular() && isIndexable(filePath) {
+				changed = append(changed, filePath)
+			}
+		}
+	}
+
+	for _, filePath := range removed {
+		if err := w.indexer.RemovePrefix(filePath); err != nil {
+			logger.Warn("failed to remove deleted path %s from index: %v", filePath, err)
+		}
+	}
+	if len(changed) > 0 {
+		if err := w.indexer.UpdateFiles(changed); err != nil {
+			logger.Warn("failed to update index: %v", err)
+		}
+	}
+}
+
+func (w *FileWatcher) addTree(root string) error {
+	return filepath.WalkDir(root, func(filePath string, entry fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			return nil
+		}
+		if shouldIgnore(filePath) {
+			return filepath.SkipDir
+		}
+		return w.watcher.Add(filePath)
+	})
+}
+
+func shouldIgnore(filePath string) bool {
+	clean := filepath.Clean(filePath)
+	for _, part := range strings.Split(clean, string(filepath.Separator)) {
+		if part == ".git" || part == ".ai-coder-context" || part == "node_modules" ||
+			part == "vendor" || part == "__pycache__" || part == "target" ||
+			part == "dist" || part == "build" {
+			return true
+		}
+	}
+	return false
+}
+
+func isIndexable(filePath string) bool {
+	switch strings.ToLower(filepath.Ext(filePath)) {
+	case ".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".rs":
+		return true
+	default:
+		return false
+	}
 }

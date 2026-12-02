@@ -6,7 +6,10 @@ import (
 	"github.com/mark3labs/mcp-go/server"
 )
 
-func RegisterTools(s *server.MCPServer, cfg *config.Config) {
+func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
+	if err := Initialize(cfg); err != nil {
+		return err
+	}
 	searchTool := mcp.NewTool("search_codebase",
 		mcp.WithDescription("Search the codebase for files matching a pattern or content query"),
 		mcp.WithString("query",
@@ -272,4 +275,43 @@ func RegisterTools(s *server.MCPServer, cfg *config.Config) {
 	s.AddTool(getContributorsTool, handleGetContributors)
 	s.AddTool(getDiffTool, handleGetDiff)
 	s.AddTool(getChangedFilesTool, handleGetChangedFiles)
+
+	// Cross-project history tools
+	listProjectsTool := mcp.NewTool("list_projects",
+		mcp.WithDescription("List recently indexed projects and their session activity"),
+		mcp.WithNumber("limit",
+			mcp.Description("Maximum number of projects to return (default: 10)"),
+		),
+	)
+	searchProjectsTool := mcp.NewTool("search_projects",
+		mcp.WithDescription("Search project history by name, path, language, or recent work"),
+		mcp.WithString("query",
+			mcp.Required(),
+			mcp.Description("Search query"),
+		),
+	)
+	registerProjectTool := mcp.NewTool("register_project",
+		mcp.WithDescription("Register a project in the persistent cross-project history"),
+		mcp.WithString("path",
+			mcp.Description("Project path (defaults to configured project)"),
+		),
+		mcp.WithString("language",
+			mcp.Description("Primary language (detected when omitted)"),
+		),
+		mcp.WithString("last_work",
+			mcp.Description("Short description of recent work"),
+		),
+	)
+	getProjectActivityTool := mcp.NewTool("get_project_activity",
+		mcp.WithDescription("Get session activity and recent work for a registered project"),
+		mcp.WithString("path",
+			mcp.Description("Project path (defaults to configured project)"),
+		),
+	)
+	s.AddTool(listProjectsTool, handleListProjects)
+	s.AddTool(searchProjectsTool, handleSearchProjects)
+	s.AddTool(registerProjectTool, handleRegisterProject)
+	s.AddTool(getProjectActivityTool, handleGetProjectActivity)
+
+	return nil
 }
