@@ -1,43 +1,83 @@
+// Package indexer maintains the in-memory code graph for one project and keeps
+// it in sync with the files on disk.
+//
+// Scans are incremental: a file whose size and modification time match the
+// previous scan is reused without being read, and a file whose content hash is
+// unchanged is not re-parsed. That makes a rescan of an unchanged project cost
+// little more than a directory listing, so queries can refresh the index on
+// demand instead of trusting a stale snapshot.
 package indexer
 
 import (
+	"bytes"
 	"crypto/sha256"
 	"encoding/hex"
 	stderrors "errors"
 	"fmt"
-	"io/fs"
 	"os"
 	"path"
 	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"time"
 
-	"github.com/codebase-brain/internal/config"
-	"github.com/codebase-brain/internal/errors"
-	"github.com/codebase-brain/internal/graph"
-	"github.com/codebase-brain/internal/logger"
-	"github.com/codebase-brain/internal/parser"
-	"github.com/codebase-brain/internal/storage"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/parser"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/storage"
 )
 
 const (
-	maxIndexedFileSize = 5 << 20 // 5 MiB
-	maxSearchResults   = 200
-	maxRelatedResults  = 500
+	// MaxFileSize is the largest source file that is indexed. Larger files are
+	// almost always generated or vendored.
+	MaxFileSize = 1 << 20
+	// MaxFiles caps the number of indexed files to bound memory use.
+	MaxFiles = 50000
+
+	maxRelatedResults = 500
+	// racyWindow: a file modified this recently is re-read even when its size
+	// and mtime match, because coarse timestamps can hide a second write.
+	racyWindow = 2 * time.Second
+	// persistInterval bounds how often background changes are written to disk.
+	persistInterval = 10 * time.Second
 )
 
-type SearchResult struct {
-	FilePath string
-	Match    string
-	Line     int
-	Score    int
-	Language string
+var ErrClosed = stderrors.New("indexer is closed")
+
+// IndexResult describes what a scan changed.
+type IndexResult struct {
+	Files     int
+	Added     int
+	Updated   int
+	Removed   int
+	Unchanged int
+	Skipped   int
+	Failed    int
+	Truncated bool
+	Duration  time.Duration
+}
+
+// Changed reports whether the scan added, updated, or removed any file.
+func (r IndexResult) Changed() bool {
+	return r.Added+r.Updated+r.Removed > 0
+}
+
+// Status describes the current state of the index.
+type Status struct {
+	Root          string
+	Files         int
+	Scanned       bool
+	LastScan      time.Time
+	Persistent    bool
+	PersistReason string
 }
 
 type RelatedResult struct {
 	FilePath string
-	Type     string
+	Type     string // "dependency" (imported by the file) or "dependent" (imports the file)
 	Distance int
 }
 
@@ -45,1042 +85,816 @@ type IndexStats struct {
 	Files       int
 	TotalBytes  int64
 	TotalTokens int
+	Languages   map[string]int
+	Largest     []FileTokens
 }
 
-type cacheEntry struct {
-	result  *parser.ParseResult
-	content string
-	hash    string
-	size    int64
-	modTime int64
-}
-
-type processedFile struct {
-	absolutePath string
-	relativePath string
-	language     string
-	result       *parser.ParseResult
-	content      string
-	hash         string
-	size         int64
-	modTime      int64
-	err          error
+type FileTokens struct {
+	Path   string
+	Tokens int
 }
 
 type Indexer struct {
-	cfg     *config.Config
+	root    string
+	gitRepo bool
+	workers int
 	parsers map[string]parser.Parser
 	storage storage.Storage
+	// storageErr explains why persistence is unavailable, if it is.
+	storageErr error
 
-	mu        sync.RWMutex
-	projGraph *graph.Graph
-	cache     map[string]*cacheEntry
-	root      string
-	baseDir   string
-	closed    bool
+	graphMu sync.RWMutex
+	graph   *graph.Graph
 
-	indexMu   sync.Mutex
+	// indexMu serializes scans, incremental updates, and persistence.
+	indexMu sync.Mutex
+
+	stateMu  sync.Mutex
+	scanned  bool
+	lastScan time.Time
+	dirty    bool
+
+	closed    atomic.Bool
 	closeOnce sync.Once
 	closeErr  error
-	workers   int
+	stop      chan struct{}
+	done      chan struct{}
 }
 
+// NewIndexer creates an indexer for cfg.ProjectPath backed by the on-disk
+// index. If the on-disk index cannot be opened (for example because another
+// server process holds its lock), the indexer falls back to memory and keeps
+// working; Status reports the reason.
 func NewIndexer(cfg *config.Config) (*Indexer, error) {
 	if cfg == nil {
 		cfg = config.Default()
 	}
-	cfgCopy := *cfg
-	root, err := filepath.Abs(cfgCopy.ProjectPath)
+	root, err := filepath.Abs(cfg.ProjectPath)
 	if err != nil {
-		return nil, errors.Wrap(errors.ErrCodeIndexError, "failed to resolve project path", err)
+		return nil, fmt.Errorf("failed to resolve project path: %w", err)
 	}
-	cfgCopy.ProjectPath = filepath.Clean(root)
-	workers := cfgCopy.Workers
-	if workers <= 0 {
-		workers = 4
-	}
-	cfgCopy.Workers = workers
-
-	parsers := map[string]parser.Parser{
-		"go": parser.NewGoParser(),
-		"js": parser.NewJSParser(),
-		"ts": parser.NewJSParser(),
-		"py": parser.NewPythonParser(),
-		"rs": parser.NewRustParser(),
-	}
-
-	store, err := storage.NewBadgerStorage(cfgCopy.ProjectPath)
-	if err != nil {
-		return nil, errors.Wrap(errors.ErrCodeStorageError, "failed to create storage", err)
-	}
-
-	idx := &Indexer{
-		cfg:       &cfgCopy,
-		parsers:   parsers,
-		storage:   store,
-		projGraph: graph.NewGraph(),
-		cache:     make(map[string]*cacheEntry),
-		root:      cfgCopy.ProjectPath,
-		baseDir:   cfgCopy.ProjectPath,
-		workers:   workers,
-	}
-
-	loaded, err := store.LoadGraph(cfgCopy.ProjectPath)
-	if err != nil {
-		logger.Warn("failed to load persisted index for %s: %v", cfgCopy.ProjectPath, err)
-	} else {
-		idx.projGraph = loaded
-		logger.Info("loaded %d files from persisted index", loaded.NodeCount())
+	root = filepath.Clean(root)
+	store, openErr := storage.Open(root)
+	idx := New(root, cfg.Workers, store)
+	if openErr != nil {
+		idx.storageErr = openErr
+		logger.Warn("persistent index unavailable, using memory for this session: %v", openErr)
 	}
 	return idx, nil
 }
 
-func (i *Indexer) Index(root string) (int, error) {
-	i.indexMu.Lock()
-	defer i.indexMu.Unlock()
-
-	if i.isClosed() {
-		return 0, fmt.Errorf("indexer is closed")
+// New creates an indexer with explicit storage. A nil store means memory only.
+func New(root string, workers int, store storage.Storage) *Indexer {
+	if workers <= 0 {
+		workers = 4
 	}
-	resolvedRoot, err := i.resolveRoot(root)
-	if err != nil {
-		return 0, err
+	if store == nil {
+		store = storage.NewMemoryStorage()
 	}
-	info, err := os.Stat(resolvedRoot)
-	if err != nil {
-		return 0, errors.Wrap(errors.ErrCodeIndexError, "cannot access project path", err)
+	idx := &Indexer{
+		root:    filepath.Clean(root),
+		gitRepo: isGitWorkTree(root),
+		workers: workers,
+		parsers: map[string]parser.Parser{
+			"go": parser.NewGoParser(),
+			"js": parser.NewJSParser(),
+			"ts": parser.NewJSParser(),
+			"py": parser.NewPythonParser(),
+			"rs": parser.NewRustParser(),
+		},
+		storage: store,
+		graph:   graph.NewGraph(),
+		stop:    make(chan struct{}),
+		done:    make(chan struct{}),
 	}
-	if !info.IsDir() {
-		return 0, errors.New(errors.ErrCodeIndexError, "project path must be a directory")
+	if loaded, err := store.LoadGraph(idx.root); err != nil {
+		logger.Warn("ignoring unreadable persisted index: %v", err)
+	} else if loaded.NodeCount() > 0 {
+		idx.graph = loaded
+		logger.Info("loaded %d files from the persisted index", loaded.NodeCount())
 	}
-
-	logger.Info("starting indexing of %s", resolvedRoot)
-	files, err := i.discoverFiles(resolvedRoot)
-	if err != nil {
-		return 0, errors.Wrap(errors.ErrCodeIndexError, "failed to discover files", err)
-	}
-	logger.Info("discovered %d indexable files", len(files))
-
-	processed := i.processFiles(resolvedRoot, files)
-	newGraph := graph.NewGraph()
-	newCache := make(map[string]*cacheEntry)
-	snapshots := make([]graph.FileSnapshot, 0, len(processed))
-	indexedCount := 0
-	failedCount := 0
-
-	for _, item := range processed {
-		if item.err != nil {
-			failedCount++
-			logger.Warn("failed to index %s: %v", item.absolutePath, item.err)
-			continue
-		}
-		indexedCount++
-		newCache[item.absolutePath] = &cacheEntry{
-			result:  item.result,
-			content: item.content,
-			hash:    item.hash,
-			size:    item.size,
-			modTime: item.modTime,
-		}
-		snapshots = append(snapshots, graph.FileSnapshot{
-			Path:     item.relativePath,
-			Language: item.language,
-			Imports:  append([]string(nil), item.result.Imports...),
-			Exports:  append([]string(nil), item.result.Exports...),
-			Symbols:  convertSymbols(item.result.Symbols),
-			Content:  item.content,
-			Hash:     item.hash,
-			Size:     item.size,
-			ModTime:  item.modTime,
-		})
-	}
-
-	resolver := newImportResolver(resolvedRoot, snapshots)
-	for idx := range snapshots {
-		snapshots[idx].Resolved = resolver.resolve(
-			snapshots[idx].Path,
-			snapshots[idx].Language,
-			snapshots[idx].Imports,
-		)
-		snapshots[idx].RelationshipsResolved = true
-		newGraph.UpsertFile(snapshots[idx])
-	}
-
-	i.mu.Lock()
-	i.projGraph = newGraph
-	i.cache = newCache
-	i.root = resolvedRoot
-	i.mu.Unlock()
-
-	if err := i.storage.SaveGraph(resolvedRoot, newGraph); err != nil {
-		return indexedCount, fmt.Errorf("indexed %d files in memory but failed to persist index: %w", indexedCount, err)
-	}
-
-	logger.Info("indexing complete: %d files indexed, %d failed", indexedCount, failedCount)
-	return indexedCount, nil
+	go idx.flushLoop()
+	return idx
 }
 
-func (i *Indexer) processFiles(root string, files []string) []processedFile {
-	workerCount := i.workers
-	if workerCount > len(files) {
-		workerCount = len(files)
+// Index scans the project, or one directory inside it, and persists any
+// changes immediately. An empty target means the whole project.
+func (i *Indexer) Index(target string) (IndexResult, error) {
+	i.indexMu.Lock()
+	defer i.indexMu.Unlock()
+	result, err := i.scanLocked(target)
+	if err != nil {
+		return result, err
 	}
-	if workerCount == 0 {
-		return []processedFile{}
+	if err := i.persistLocked(); err != nil {
+		return result, fmt.Errorf("index updated in memory but could not be saved: %w", err)
+	}
+	return result, nil
+}
+
+// EnsureFresh rescans the project when the last full scan is older than
+// maxAge. maxAge 0 always rescans; a negative maxAge scans only once per
+// process. Concurrent callers share one scan.
+func (i *Indexer) EnsureFresh(maxAge time.Duration) error {
+	if i.isFresh(maxAge) {
+		return nil
+	}
+	i.indexMu.Lock()
+	defer i.indexMu.Unlock()
+	if maxAge != 0 && i.isFresh(maxAge) {
+		return nil
+	}
+	_, err := i.scanLocked("")
+	return err
+}
+
+func (i *Indexer) isFresh(maxAge time.Duration) bool {
+	i.stateMu.Lock()
+	defer i.stateMu.Unlock()
+	if !i.scanned {
+		return false
+	}
+	if maxAge < 0 {
+		return true
+	}
+	return maxAge > 0 && time.Since(i.lastScan) < maxAge
+}
+
+type fileStatus int
+
+const (
+	statusUnchanged fileStatus = iota
+	statusTouched              // same content, new size/mtime metadata
+	statusAdded
+	statusUpdated
+	statusSkipped
+	statusMissing
+	statusFailed
+)
+
+type outcome struct {
+	rel    string
+	status fileStatus
+	file   graph.FileSnapshot
+	err    error
+}
+
+func (i *Indexer) scanLocked(target string) (IndexResult, error) {
+	if i.closed.Load() {
+		return IndexResult{}, ErrClosed
+	}
+	started := time.Now()
+	dir, relPrefix, err := i.resolveDir(target)
+	if err != nil {
+		return IndexResult{}, err
 	}
 
+	files, truncated, err := discoverFiles(i.root, dir)
+	if err != nil {
+		return IndexResult{}, fmt.Errorf("failed to list project files: %w", err)
+	}
+	previous := i.snapshotMap()
+	outcomes := i.processAll(files, previous)
+
+	result := IndexResult{Truncated: truncated}
+	next := make([]graph.FileSnapshot, 0, len(previous)+len(files))
+	seen := make(map[string]bool, len(outcomes))
+	touched := false
+	for _, item := range outcomes {
+		switch item.status {
+		case statusUnchanged:
+			result.Unchanged++
+		case statusTouched:
+			result.Unchanged++
+			touched = true
+		case statusAdded:
+			result.Added++
+		case statusUpdated:
+			result.Updated++
+		case statusSkipped:
+			result.Skipped++
+			continue
+		case statusMissing:
+			continue
+		case statusFailed:
+			result.Failed++
+			logger.Debug("failed to index %s: %v", item.rel, item.err)
+			continue
+		}
+		seen[item.rel] = true
+		next = append(next, item.file)
+	}
+	for rel, old := range previous {
+		if !inScope(rel, relPrefix) {
+			next = append(next, old)
+			continue
+		}
+		if !seen[rel] {
+			result.Removed++
+		}
+	}
+	result.Files = len(next)
+
+	if result.Changed() || touched {
+		i.installLocked(next)
+	}
+	if relPrefix == "" {
+		i.stateMu.Lock()
+		i.scanned = true
+		i.lastScan = started
+		i.stateMu.Unlock()
+	}
+	if truncated {
+		logger.Warn("project has more than %d indexable files; only the first %d are indexed", MaxFiles, MaxFiles)
+	}
+	result.Duration = time.Since(started)
+	if result.Changed() {
+		logger.Info("index updated in %s: %d added, %d updated, %d removed (%d files)",
+			result.Duration.Round(time.Millisecond), result.Added, result.Updated, result.Removed, result.Files)
+	}
+	return result, nil
+}
+
+func (i *Indexer) processAll(files []string, previous map[string]graph.FileSnapshot) []outcome {
+	workers := i.workers
+	if workers > len(files) {
+		workers = len(files)
+	}
+	if workers == 0 {
+		return nil
+	}
 	jobs := make(chan string)
-	results := make(chan processedFile, workerCount)
+	results := make(chan outcome, workers)
 	var wg sync.WaitGroup
-
-	for worker := 0; worker < workerCount; worker++ {
+	for w := 0; w < workers; w++ {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			for file := range jobs {
-				results <- i.processFile(root, file)
+			for rel := range jobs {
+				old, has := previous[rel]
+				results <- i.processFile(rel, old, has)
 			}
 		}()
 	}
-
 	go func() {
-		for _, file := range files {
-			jobs <- file
+		for _, rel := range files {
+			jobs <- rel
 		}
 		close(jobs)
 		wg.Wait()
 		close(results)
 	}()
-
-	processed := make([]processedFile, 0, len(files))
-	for result := range results {
-		processed = append(processed, result)
+	outcomes := make([]outcome, 0, len(files))
+	for item := range results {
+		outcomes = append(outcomes, item)
 	}
-	sort.Slice(processed, func(a, b int) bool {
-		return processed[a].absolutePath < processed[b].absolutePath
-	})
-	return processed
+	return outcomes
 }
 
-func (i *Indexer) processFile(root, file string) processedFile {
-	item := processedFile{absolutePath: file}
-	language := detectLanguage(file)
+func (i *Indexer) processFile(rel string, previous graph.FileSnapshot, hasPrevious bool) outcome {
+	item := outcome{rel: rel}
+	language := detectLanguage(rel)
 	p, ok := i.parsers[language]
 	if !ok {
-		item.err = fmt.Errorf("no parser for %s", file)
+		item.status = statusSkipped
 		return item
 	}
+	abs := filepath.Join(i.root, filepath.FromSlash(rel))
 
-	before, err := os.Stat(file)
-	if err != nil {
-		item.err = err
-		return item
-	}
-	if !before.Mode().IsRegular() {
-		item.err = fmt.Errorf("not a regular file")
-		return item
-	}
-	if before.Size() > maxIndexedFileSize {
-		item.err = fmt.Errorf("file exceeds %d byte indexing limit", maxIndexedFileSize)
-		return item
-	}
-
-	contentBytes, err := os.ReadFile(file)
-	if err != nil {
-		item.err = err
-		return item
-	}
-	after, err := os.Stat(file)
-	if err != nil {
-		item.err = err
-		return item
-	}
-	if before.Size() != after.Size() || before.ModTime() != after.ModTime() {
-		item.err = fmt.Errorf("file changed while being read")
-		return item
-	}
-
-	content := string(contentBytes)
-	digest := sha256.Sum256(contentBytes)
-	hash := hex.EncodeToString(digest[:])
-	relativePath, err := filepath.Rel(root, file)
-	if err != nil {
-		item.err = err
-		return item
-	}
-	relativePath = filepath.ToSlash(relativePath)
-
-	i.mu.RLock()
-	cached := i.cache[file]
-	i.mu.RUnlock()
-
-	var parseResult *parser.ParseResult
-	if cached != nil && cached.hash == hash {
-		parseResult = cached.result
-	} else {
-		parseResult, err = p.ParseFile(file)
+	var content []byte
+	var size, modTime int64
+	for attempt := 0; ; attempt++ {
+		before, err := os.Stat(abs)
 		if err != nil {
-			item.err = err
+			if stderrors.Is(err, os.ErrNotExist) {
+				item.status = statusMissing
+			} else {
+				item.status, item.err = statusFailed, err
+			}
 			return item
+		}
+		if !before.Mode().IsRegular() || before.Size() > MaxFileSize {
+			item.status = statusSkipped
+			return item
+		}
+		size, modTime = before.Size(), before.ModTime().UnixNano()
+		if hasPrevious && previous.Size == size && previous.ModTime == modTime &&
+			time.Since(before.ModTime()) > racyWindow {
+			item.status, item.file = statusUnchanged, previous
+			return item
+		}
+		content, err = os.ReadFile(abs)
+		if err != nil {
+			if stderrors.Is(err, os.ErrNotExist) {
+				item.status = statusMissing
+			} else {
+				item.status, item.err = statusFailed, err
+			}
+			return item
+		}
+		after, err := os.Stat(abs)
+		stable := err == nil && after.Size() == before.Size() && after.ModTime().Equal(before.ModTime())
+		if stable {
+			break
+		}
+		if attempt >= 2 {
+			// The file keeps changing (an editor or generator is writing it).
+			// Index what was read and force a re-read on the next scan.
+			size, modTime = int64(len(content)), 0
+			break
 		}
 	}
 
-	item.relativePath = relativePath
-	item.language = language
-	item.result = parseResult
-	item.content = content
-	item.hash = hash
-	item.size = after.Size()
-	item.modTime = after.ModTime().UnixNano()
+	if isBinary(content) || looksMinified(content) {
+		item.status = statusSkipped
+		return item
+	}
+	digest := sha256.Sum256(content)
+	hash := hex.EncodeToString(digest[:])
+	if hasPrevious && previous.Hash == hash {
+		updated := previous
+		updated.Size, updated.ModTime = size, modTime
+		item.file = updated
+		item.status = statusTouched
+		if previous.Size == size && previous.ModTime == modTime {
+			item.status = statusUnchanged
+		}
+		return item
+	}
+
+	file := graph.FileSnapshot{
+		Path:     rel,
+		Language: language,
+		Content:  string(content),
+		Hash:     hash,
+		Size:     size,
+		ModTime:  modTime,
+		Imports:  []string{},
+		Exports:  []string{},
+		Symbols:  []graph.Symbol{},
+	}
+	// A parse failure keeps the file searchable by content; it only loses
+	// structure until it parses again.
+	if parsed, err := p.ParseSource(abs, content); err == nil && parsed != nil {
+		file.Imports = append([]string(nil), parsed.Imports...)
+		file.Exports = append([]string(nil), parsed.Exports...)
+		file.Symbols = convertSymbols(rel, parsed.Symbols)
+	} else if err != nil {
+		logger.Debug("indexing %s without structure: %v", rel, err)
+	}
+	item.file = file
+	item.status = statusAdded
+	if hasPrevious {
+		item.status = statusUpdated
+	}
 	return item
 }
 
-func (i *Indexer) Search(query string, limit int) []SearchResult {
-	return i.SearchScoped(query, "", limit)
+// installLocked resolves imports for the full file set and swaps in a new graph.
+func (i *Indexer) installLocked(files []graph.FileSnapshot) {
+	resolver := newImportResolver(i.root, files)
+	for index := range files {
+		files[index].Resolved = resolver.resolve(files[index].Path, files[index].Language, files[index].Imports)
+		files[index].RelationshipsResolved = true
+	}
+	next := graph.NewGraph()
+	next.Restore(graph.Snapshot{Version: 1, Files: files})
+	i.graphMu.Lock()
+	i.graph = next
+	i.graphMu.Unlock()
+	i.stateMu.Lock()
+	i.dirty = true
+	i.stateMu.Unlock()
 }
 
-func (i *Indexer) SearchScoped(query, scope string, limit int) []SearchResult {
-	query = strings.TrimSpace(query)
-	if query == "" {
-		return []SearchResult{}
+// UpdateFiles re-indexes specific files, typically from file watcher events.
+// Missing files are removed from the index.
+func (i *Indexer) UpdateFiles(paths []string) error {
+	i.indexMu.Lock()
+	defer i.indexMu.Unlock()
+	if i.closed.Load() {
+		return ErrClosed
 	}
-	limit = normalizeSearchLimit(limit)
-	scopePath, ok := i.scopePath(scope)
-	if !ok {
-		return []SearchResult{}
+	current := i.snapshotMap()
+	changed := false
+	var errs []error
+	rels := make([]string, 0, len(paths))
+	for _, candidate := range paths {
+		if rel, err := i.ResolvePath(candidate); err == nil && rel != "." {
+			rels = append(rels, rel)
+		}
 	}
-
-	root, snapshot := i.graphSnapshot()
-	_ = root
-	lowerQuery := strings.ToLower(query)
-	terms := strings.Fields(lowerQuery)
-	wildcard := strings.ContainsAny(query, "*?[")
-
-	results := make([]SearchResult, 0)
-	for _, node := range snapshot.Files {
-		if scopePath != "" && node.Path != scopePath && !strings.HasPrefix(node.Path, scopePath+"/") {
+	skip := excluded(i.root, i.gitRepo, rels)
+	for _, rel := range rels {
+		if skip[rel] {
+			if _, has := current[rel]; has {
+				delete(current, rel)
+				changed = true
+			}
 			continue
 		}
-		if result, matched := scoreFile(node, lowerQuery, terms, wildcard); matched {
-			results = append(results, result)
+		old, has := current[rel]
+		item := i.processFile(rel, old, has)
+		switch item.status {
+		case statusAdded, statusUpdated, statusTouched:
+			current[rel] = item.file
+			changed = true
+		case statusMissing, statusSkipped:
+			if has {
+				delete(current, rel)
+				changed = true
+			}
+		case statusFailed:
+			errs = append(errs, fmt.Errorf("%s: %w", rel, item.err))
 		}
 	}
-
-	sortSearchResults(results)
-	if len(results) > limit {
-		results = results[:limit]
+	if changed {
+		i.installLocked(mapValues(current))
 	}
-	return results
+	return stderrors.Join(errs...)
 }
 
-// SearchTerms returns files that match any of the supplied semantic terms.
-func (i *Indexer) SearchTerms(terms []string, filePath string, limit int) []SearchResult {
-	limit = normalizeSearchLimit(limit)
-	cleanTerms := make([]string, 0, len(terms))
-	seen := make(map[string]bool)
-	for _, term := range terms {
-		term = strings.ToLower(strings.TrimSpace(term))
-		if len(term) < 2 || seen[term] {
-			continue
-		}
-		seen[term] = true
-		cleanTerms = append(cleanTerms, term)
-	}
-	if len(cleanTerms) == 0 {
-		return []SearchResult{}
-	}
+// RemovePrefix removes a file, or every file below a directory, from the index.
+func (i *Indexer) RemovePrefix(target string) error {
+	return i.RemoveFiles([]string{target})
+}
 
-	filterPath := ""
-	if strings.TrimSpace(filePath) != "" {
-		resolved, err := i.ResolvePath(filePath)
+// RemoveFiles removes files or directory trees from the index.
+func (i *Indexer) RemoveFiles(paths []string) error {
+	i.indexMu.Lock()
+	defer i.indexMu.Unlock()
+	if i.closed.Load() {
+		return ErrClosed
+	}
+	current := i.snapshotMap()
+	changed := false
+	for _, candidate := range paths {
+		rel, err := i.ResolvePath(candidate)
 		if err != nil {
-			return []SearchResult{}
-		}
-		filterPath = resolved
-	}
-
-	_, snapshot := i.graphSnapshot()
-	results := make([]SearchResult, 0)
-	for _, file := range snapshot.Files {
-		if filterPath != "" && file.Path != filterPath {
 			continue
 		}
-		score := 0
-		firstLine := 0
-		match := ""
-		for _, term := range cleanTerms {
-			termScore := 0
-			if containsTerm(file.Path, term) {
-				termScore += 20
+		for existing := range current {
+			if rel == "." || existing == rel || strings.HasPrefix(existing, rel+"/") {
+				delete(current, existing)
+				changed = true
 			}
-			for _, symbol := range file.Symbols {
-				if containsTerm(symbol.Name, term) {
-					termScore += 30
-					if firstLine == 0 {
-						firstLine = symbol.Location.Line
-						match = "symbol: " + symbol.Name
-					}
+		}
+	}
+	if changed {
+		i.installLocked(mapValues(current))
+	}
+	return nil
+}
+
+func (i *Indexer) persistLocked() error {
+	i.stateMu.Lock()
+	dirty := i.dirty
+	i.stateMu.Unlock()
+	if !dirty {
+		return nil
+	}
+	if !i.storage.Persistent() {
+		i.stateMu.Lock()
+		i.dirty = false
+		i.stateMu.Unlock()
+		return nil
+	}
+	if err := i.storage.SaveGraph(i.root, i.currentGraph()); err != nil {
+		return err
+	}
+	i.stateMu.Lock()
+	i.dirty = false
+	i.stateMu.Unlock()
+	return nil
+}
+
+func (i *Indexer) flushLoop() {
+	defer close(i.done)
+	ticker := time.NewTicker(persistInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-i.stop:
+			return
+		case <-ticker.C:
+			i.indexMu.Lock()
+			if !i.closed.Load() {
+				if err := i.persistLocked(); err != nil {
+					logger.Warn("failed to save index: %v", err)
 				}
 			}
-			if index := indexTerm(file.Content, term); index >= 0 {
-				termScore += 10
-				if firstLine == 0 {
-					line, snippet := lineAtOffset(file.Content, index)
-					firstLine = line
-					match = snippet
-				}
-			}
-			score += termScore
-		}
-		if score > 0 {
-			if match == "" {
-				match = "semantic concept match"
-			}
-			results = append(results, SearchResult{
-				FilePath: file.Path,
-				Match:    match,
-				Line:     firstLine,
-				Score:    score,
-				Language: file.Language,
-			})
+			i.indexMu.Unlock()
 		}
 	}
-	sortSearchResults(results)
-	if len(results) > limit {
-		results = results[:limit]
-	}
-	return results
 }
 
-func (i *Indexer) GetRelated(filePath string, depth int) []RelatedResult {
-	results := []RelatedResult{}
-	if depth <= 0 {
-		return results
-	}
-	resolved, err := i.ResolvePath(filePath)
-	if err != nil {
-		return results
-	}
-	_, snapshot := i.graphSnapshot()
-	files := make(map[string]graph.FileSnapshot, len(snapshot.Files))
-	for _, file := range snapshot.Files {
-		files[file.Path] = file
-	}
-	if _, ok := files[resolved]; !ok {
-		return results
-	}
-
-	visited := map[string]bool{resolved: true}
-	currentLevel := []string{resolved}
-	for distance := 1; distance <= depth && len(currentLevel) > 0; distance++ {
-		nextSet := make(map[string]bool)
-		for _, current := range currentLevel {
-			for _, dep := range files[current].Resolved {
-				if !visited[dep] {
-					if _, exists := files[dep]; exists {
-						nextSet[dep] = true
-					}
-				}
-			}
-		}
-		next := make([]string, 0, len(nextSet))
-		for dep := range nextSet {
-			next = append(next, dep)
-			visited[dep] = true
-		}
-		sort.Strings(next)
-		for _, dep := range next {
-			results = append(results, RelatedResult{FilePath: dep, Type: "dependency", Distance: distance})
-			if len(results) >= maxRelatedResults {
-				return results
-			}
-		}
-		currentLevel = next
-	}
-	return results
+// Close saves pending changes and releases the on-disk index.
+func (i *Indexer) Close() error {
+	i.closeOnce.Do(func() {
+		close(i.stop)
+		<-i.done
+		i.indexMu.Lock()
+		defer i.indexMu.Unlock()
+		saveErr := i.persistLocked()
+		i.closed.Store(true)
+		i.closeErr = stderrors.Join(saveErr, i.storage.Close())
+	})
+	return i.closeErr
 }
 
-func (i *Indexer) NodeCount() int {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.projGraph.NodeCount()
+func (i *Indexer) currentGraph() *graph.Graph {
+	i.graphMu.RLock()
+	defer i.graphMu.RUnlock()
+	return i.graph
 }
 
-func (i *Indexer) GetGraphOverview(limit int) []*graph.Node {
-	if limit <= 0 {
-		return []*graph.Node{}
-	}
-	i.mu.RLock()
-	nodes := i.projGraph.GetNodesLimited(limit)
-	i.mu.RUnlock()
-	return nodes
+func (i *Indexer) snapshotFiles() []graph.FileSnapshot {
+	return i.currentGraph().Snapshot().Files
 }
 
-func (i *Indexer) GetFileContext(filePath, contextType string) string {
-	resolved, err := i.ResolvePath(filePath)
-	if err != nil {
-		return "File not found in index"
+func (i *Indexer) snapshotMap() map[string]graph.FileSnapshot {
+	files := i.snapshotFiles()
+	result := make(map[string]graph.FileSnapshot, len(files))
+	for _, file := range files {
+		result[file.Path] = file
 	}
-	i.mu.RLock()
-	file, ok := i.projGraph.GetFileSnapshot(resolved)
-	i.mu.RUnlock()
-	if !ok {
-		return "File not found in index"
-	}
-
-	output := "File: " + file.Path + "\n"
-	output += "Language: " + file.Language + "\n"
-	if contextType == "all" || contextType == "imports" {
-		if len(file.Imports) > 0 {
-			output += "\nImports:\n"
-			for _, imp := range file.Imports {
-				output += "  - " + imp + "\n"
-			}
-		}
-	}
-	if contextType == "all" || contextType == "exports" {
-		if len(file.Exports) > 0 {
-			output += "\nExports:\n"
-			for _, exp := range file.Exports {
-				output += "  - " + exp + "\n"
-			}
-		}
-	}
-	if contextType == "all" || contextType == "dependencies" {
-		if len(file.Resolved) > 0 {
-			output += "\nDependencies:\n"
-			for _, dep := range file.Resolved {
-				output += "  - " + dep + "\n"
-			}
-		}
-	}
-	if contextType == "all" && len(file.Symbols) > 0 {
-		output += "\nSymbols:\n"
-		for _, symbol := range file.Symbols {
-			output += fmt.Sprintf("  - %s %s (line %d)\n", symbol.Type, symbol.Name, symbol.Location.Line)
-		}
-	}
-	return output
+	return result
 }
 
-func (i *Indexer) GetFileInfo(filePath string) (graph.FileSnapshot, bool) {
-	resolved, err := i.ResolvePath(filePath)
-	if err != nil {
-		return graph.FileSnapshot{}, false
-	}
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.projGraph.GetFileSnapshot(resolved)
-}
-
-func (i *Indexer) Stats() IndexStats {
-	_, snapshot := i.graphSnapshot()
-	stats := IndexStats{Files: len(snapshot.Files)}
-	for _, file := range snapshot.Files {
-		stats.TotalBytes += int64(len(file.Content))
-		stats.TotalTokens += estimateTokens(file.Content)
-	}
-	return stats
-}
-
+// Root returns the absolute project root.
 func (i *Indexer) Root() string {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
 	return i.root
 }
 
+// Status reports index size, freshness, and persistence.
+func (i *Indexer) Status() Status {
+	i.stateMu.Lock()
+	status := Status{Root: i.root, Scanned: i.scanned, LastScan: i.lastScan}
+	i.stateMu.Unlock()
+	status.Files = i.NodeCount()
+	status.Persistent = i.storage.Persistent()
+	if i.storageErr != nil {
+		status.PersistReason = i.storageErr.Error()
+	}
+	return status
+}
+
+func (i *Indexer) NodeCount() int {
+	return i.currentGraph().NodeCount()
+}
+
+// ResolvePath converts an absolute or project-relative path to the
+// slash-separated project-relative form used by the index ("." is the root).
 func (i *Indexer) ResolvePath(filePath string) (string, error) {
 	filePath = strings.TrimSpace(filePath)
 	if filePath == "" {
 		return "", fmt.Errorf("file path is required")
 	}
-	root := i.Root()
-	candidate := filePath
+	candidate := filepath.FromSlash(filePath)
 	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(root, candidate)
+		candidate = filepath.Join(i.root, candidate)
 	}
-	candidate = filepath.Clean(candidate)
-	rel, err := filepath.Rel(root, candidate)
+	rel, err := filepath.Rel(i.root, filepath.Clean(candidate))
 	if err != nil {
 		return "", err
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path is outside the indexed project")
+		return "", fmt.Errorf("path is outside the project: %s", filePath)
 	}
 	return filepath.ToSlash(rel), nil
 }
 
-func (i *Indexer) UpdateFiles(paths []string) error {
-	i.indexMu.Lock()
-	defer i.indexMu.Unlock()
-	if i.isClosed() {
-		return fmt.Errorf("indexer is closed")
+func (i *Indexer) resolveDir(target string) (string, string, error) {
+	if strings.TrimSpace(target) == "" {
+		target = i.root
 	}
-
-	root := i.Root()
-	var errs []error
-	for _, filePath := range paths {
-		absolute, err := i.absolutePath(filePath)
-		if err != nil {
-			continue
-		}
-		info, err := os.Stat(absolute)
-		if err != nil {
-			if os.IsNotExist(err) {
-				i.removeFileLocked(absolute)
-				continue
-			}
-			errs = append(errs, err)
-			continue
-		}
-		if info.IsDir() {
-			continue
-		}
-		item := i.processFile(root, absolute)
-		if item.err != nil {
-			errs = append(errs, item.err)
-			continue
-		}
-		file := graph.FileSnapshot{
-			Path:     item.relativePath,
-			Language: item.language,
-			Imports:  append([]string(nil), item.result.Imports...),
-			Exports:  append([]string(nil), item.result.Exports...),
-			Symbols:  convertSymbols(item.result.Symbols),
-			Content:  item.content,
-			Hash:     item.hash,
-			Size:     item.size,
-			ModTime:  item.modTime,
-		}
-		i.mu.Lock()
-		i.cache[absolute] = &cacheEntry{
-			result: item.result, content: item.content, hash: item.hash,
-			size: item.size, modTime: item.modTime,
-		}
-		i.projGraph.UpsertFile(file)
-		i.mu.Unlock()
-	}
-
-	i.reResolveAll(root)
-	if err := i.saveCurrentGraph(); err != nil {
-		errs = append(errs, err)
-	}
-	return stderrors.Join(errs...)
-}
-
-func (i *Indexer) RemoveFiles(paths []string) error {
-	i.indexMu.Lock()
-	defer i.indexMu.Unlock()
-	if i.isClosed() {
-		return fmt.Errorf("indexer is closed")
-	}
-	for _, filePath := range paths {
-		absolute, err := i.absolutePath(filePath)
-		if err != nil {
-			continue
-		}
-		i.removeFileLocked(absolute)
-	}
-	i.reResolveAll(i.Root())
-	return i.saveCurrentGraph()
-}
-
-// RemovePrefix removes a file or every indexed file below a deleted directory.
-func (i *Indexer) RemovePrefix(filePath string) error {
-	i.indexMu.Lock()
-	defer i.indexMu.Unlock()
-	if i.isClosed() {
-		return fmt.Errorf("indexer is closed")
-	}
-	absolute, err := i.absolutePath(filePath)
+	rel, err := i.ResolvePath(target)
 	if err != nil {
-		return nil
+		return "", "", err
 	}
-	root := i.Root()
-	rel, err := filepath.Rel(root, absolute)
+	dir := filepath.Join(i.root, filepath.FromSlash(rel))
+	info, err := os.Stat(dir)
 	if err != nil {
-		return err
+		return "", "", fmt.Errorf("cannot access %s: %w", target, err)
 	}
-	rel = filepath.ToSlash(rel)
-	matchAll := rel == "."
-	prefix := strings.TrimSuffix(rel, "/") + "/"
-	if matchAll {
-		prefix = ""
+	if !info.IsDir() {
+		return "", "", fmt.Errorf("not a directory: %s", target)
 	}
-
-	i.mu.Lock()
-	snapshot := i.projGraph.Snapshot()
-	removed := false
-	for _, file := range snapshot.Files {
-		if matchAll || file.Path == rel || strings.HasPrefix(file.Path, prefix) {
-			i.projGraph.RemoveFile(file.Path)
-			removed = true
-		}
+	if rel == "." {
+		rel = ""
 	}
-	for cachedPath := range i.cache {
-		cachedRel, err := filepath.Rel(root, cachedPath)
-		if err == nil {
-			cachedRel = filepath.ToSlash(cachedRel)
-			if matchAll || cachedRel == rel || strings.HasPrefix(cachedRel, prefix) {
-				delete(i.cache, cachedPath)
-			}
-		}
-	}
-	i.mu.Unlock()
-	if !removed {
-		return nil
-	}
-	i.reResolveAll(root)
-	return i.saveCurrentGraph()
+	return dir, rel, nil
 }
 
-func (i *Indexer) removeFileLocked(absolute string) {
-	root := i.Root()
-	rel, err := filepath.Rel(root, absolute)
+func inScope(rel, prefix string) bool {
+	return prefix == "" || rel == prefix || strings.HasPrefix(rel, prefix+"/")
+}
+
+// GetFileInfo returns the indexed data for a file.
+func (i *Indexer) GetFileInfo(filePath string) (graph.FileSnapshot, bool) {
+	rel, err := i.ResolvePath(filePath)
 	if err != nil {
-		return
+		return graph.FileSnapshot{}, false
 	}
-	rel = filepath.ToSlash(rel)
-	i.mu.Lock()
-	delete(i.cache, absolute)
-	i.projGraph.RemoveFile(rel)
-	i.mu.Unlock()
+	return i.currentGraph().GetFileSnapshot(rel)
 }
 
-func (i *Indexer) reResolveAll(root string) {
-	i.mu.RLock()
-	snapshot := i.projGraph.Snapshot()
-	i.mu.RUnlock()
-	resolver := newImportResolver(root, snapshot.Files)
-	dependencies := make(map[string][]string, len(snapshot.Files))
-	for _, file := range snapshot.Files {
-		dependencies[file.Path] = resolver.resolve(file.Path, file.Language, file.Imports)
+// Files returns up to limit indexed files in path order.
+func (i *Indexer) Files(limit int) []graph.FileSnapshot {
+	files := i.snapshotFiles()
+	if limit > 0 && len(files) > limit {
+		files = files[:limit]
 	}
-	i.mu.Lock()
-	i.projGraph.SetResolvedDependencies(dependencies)
-	i.mu.Unlock()
+	return files
 }
 
-func (i *Indexer) saveCurrentGraph() error {
-	i.mu.RLock()
-	root := i.root
-	snapshotGraph := i.projGraph
-	i.mu.RUnlock()
-	return i.storage.SaveGraph(root, snapshotGraph)
+// GetGraphOverview returns up to limit file nodes in path order.
+func (i *Indexer) GetGraphOverview(limit int) []*graph.Node {
+	if limit <= 0 {
+		return []*graph.Node{}
+	}
+	return i.currentGraph().GetNodesLimited(limit)
 }
 
-func (i *Indexer) graphSnapshot() (string, graph.Snapshot) {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.root, i.projGraph.Snapshot()
-}
-
-func (i *Indexer) discoverFiles(root string) ([]string, error) {
-	files := make([]string, 0)
-	err := filepath.WalkDir(root, func(filePath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return walkErr
-		}
-		name := entry.Name()
-		if entry.IsDir() {
-			if filePath != root && shouldSkipDir(name) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		if entry.Type()&os.ModeSymlink != 0 {
-			return nil
-		}
-		if !entry.Type().IsRegular() || detectLanguage(filePath) == "" {
-			return nil
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		if info.Size() > maxIndexedFileSize {
-			logger.Debug("skipping large file %s (%d bytes)", filePath, info.Size())
-			return nil
-		}
-		files = append(files, filePath)
-		return nil
-	})
+// GetRelated walks resolved imports breadth-first. direction is "both"
+// (default), "dependencies" (files this file imports), or "dependents" (files
+// that import this file).
+func (i *Indexer) GetRelated(filePath string, depth int, direction string) []RelatedResult {
+	results := []RelatedResult{}
+	if depth <= 0 {
+		return results
+	}
+	rel, err := i.ResolvePath(filePath)
 	if err != nil {
-		return nil, err
+		return results
 	}
-	sort.Strings(files)
-	return files, nil
-}
-
-func (i *Indexer) resolveRoot(root string) (string, error) {
-	root = strings.TrimSpace(root)
-	base := i.baseDir
-	if root == "" {
-		root = base
+	files := i.snapshotMap()
+	if _, ok := files[rel]; !ok {
+		return results
 	}
-	candidate := root
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(base, candidate)
-	}
-	candidate = filepath.Clean(candidate)
-	rel, err := filepath.Rel(base, candidate)
-	if err != nil {
-		return "", err
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", errors.New(errors.ErrCodeInvalidInput, "project path must stay within the configured project")
-	}
-	return candidate, nil
-}
-
-func (i *Indexer) absolutePath(filePath string) (string, error) {
-	root := i.Root()
-	candidate := filePath
-	if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(root, candidate)
-	}
-	candidate = filepath.Clean(candidate)
-	rel, err := filepath.Rel(root, candidate)
-	if err != nil {
-		return "", err
-	}
-	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return "", fmt.Errorf("path is outside the indexed project")
-	}
-	return candidate, nil
-}
-
-func (i *Indexer) scopePath(scope string) (string, bool) {
-	scope = strings.TrimSpace(scope)
-	if scope == "" || scope == "." {
-		return "", true
-	}
-	resolved, err := i.ResolvePath(scope)
-	if err != nil {
-		return "", false
-	}
-	if resolved == "." {
-		return "", true
-	}
-	return strings.TrimSuffix(resolved, "/"), true
-}
-
-func (i *Indexer) isClosed() bool {
-	i.mu.RLock()
-	defer i.mu.RUnlock()
-	return i.closed
-}
-
-func (i *Indexer) ClearCache() {
-	i.indexMu.Lock()
-	defer i.indexMu.Unlock()
-	i.mu.Lock()
-	i.cache = make(map[string]*cacheEntry)
-	i.mu.Unlock()
-}
-
-func (i *Indexer) Close() error {
-	i.closeOnce.Do(func() {
-		i.indexMu.Lock()
-		defer i.indexMu.Unlock()
-		i.mu.Lock()
-		i.closed = true
-		i.mu.Unlock()
-		if i.storage != nil {
-			i.closeErr = i.storage.Close()
-		}
-	})
-	return i.closeErr
-}
-
-func scoreFile(file graph.FileSnapshot, query string, terms []string, wildcard bool) (SearchResult, bool) {
-	result := SearchResult{FilePath: file.Path, Language: file.Language}
-	lowerPath := strings.ToLower(file.Path)
-	base := path.Base(lowerPath)
-
-	if wildcard {
-		matched, _ := path.Match(strings.ToLower(query), base)
-		if !matched {
-			matched, _ = path.Match(strings.ToLower(query), lowerPath)
-		}
-		if matched {
-			result.Score = 100
-			result.Match = "file pattern match"
-			return result, true
-		}
-		return result, false
-	}
-
-	score := 0
-	switch {
-	case base == query:
-		score = 200
-		result.Match = "file name match"
-	case strings.Contains(base, query):
-		score = 140
-		result.Match = "file name match"
-	case strings.Contains(lowerPath, query):
-		score = 100
-		result.Match = "file path match"
-	}
-
-	for _, symbol := range file.Symbols {
-		lowerName := strings.ToLower(symbol.Name)
-		symbolScore := 0
-		switch {
-		case lowerName == query:
-			symbolScore = 180
-		case strings.HasPrefix(lowerName, query):
-			symbolScore = 130
-		case strings.Contains(lowerName, query):
-			symbolScore = 90
-		}
-		if symbolScore > score {
-			score = symbolScore
-			result.Line = symbol.Location.Line
-			result.Match = fmt.Sprintf("symbol: %s (%s)", symbol.Name, symbol.Type)
+	dependents := make(map[string][]string)
+	for _, file := range files {
+		for _, dep := range file.Resolved {
+			dependents[dep] = append(dependents[dep], file.Path)
 		}
 	}
 
-	for _, exported := range file.Exports {
-		if strings.Contains(strings.ToLower(exported), query) && score < 80 {
-			score = 80
-			result.Match = "export: " + exported
-		}
-	}
-	for _, imported := range file.Imports {
-		if strings.Contains(strings.ToLower(imported), query) && score < 60 {
-			score = 60
-			result.Match = "import: " + imported
-		}
-	}
-
-	for lineNumber, line := range strings.Split(file.Content, "\n") {
-		lowerLine := strings.ToLower(line)
-		matched := strings.Contains(lowerLine, query)
-		if !matched && len(terms) > 1 {
-			matched = true
-			for _, term := range terms {
-				if !strings.Contains(lowerLine, term) {
-					matched = false
-					break
+	walk := func(kind string, next func(string) []string) {
+		visited := map[string]bool{rel: true}
+		level := []string{rel}
+		for distance := 1; distance <= depth && len(level) > 0; distance++ {
+			found := make(map[string]bool)
+			for _, current := range level {
+				for _, candidate := range next(current) {
+					if _, exists := files[candidate]; exists && !visited[candidate] {
+						found[candidate] = true
+					}
 				}
 			}
-		}
-		if matched {
-			contentScore := 50
-			if strings.Contains(lowerLine, query) {
-				contentScore += 10
+			level = make([]string, 0, len(found))
+			for candidate := range found {
+				visited[candidate] = true
+				level = append(level, candidate)
 			}
-			if contentScore >= score {
-				score = contentScore
-				result.Line = lineNumber + 1
-				result.Match = strings.TrimSpace(line)
+			sort.Strings(level)
+			for _, candidate := range level {
+				if len(results) >= maxRelatedResults {
+					return
+				}
+				results = append(results, RelatedResult{FilePath: candidate, Type: kind, Distance: distance})
 			}
-			break
 		}
 	}
-
-	if len(result.Match) > 240 {
-		result.Match = string([]rune(result.Match)[:240]) + "..."
+	if direction != "dependents" {
+		walk("dependency", func(current string) []string { return files[current].Resolved })
 	}
-	if score == 0 {
-		return SearchResult{}, false
+	if direction != "dependencies" {
+		walk("dependent", func(current string) []string { return dependents[current] })
 	}
-	result.Score = score
-	return result, true
+	return results
 }
 
-func sortSearchResults(results []SearchResult) {
-	sort.Slice(results, func(i, j int) bool {
-		if results[i].Score != results[j].Score {
-			return results[i].Score > results[j].Score
+// GetFileContext renders imports, exports, dependencies, dependents, and
+// symbols for one file.
+func (i *Indexer) GetFileContext(filePath, contextType string) string {
+	file, ok := i.GetFileInfo(filePath)
+	if !ok {
+		return "File not found in index: " + filePath
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "File: %s\nLanguage: %s\nLines: %d | Size: %d bytes | ~%d tokens\n",
+		file.Path, LanguageName(file.Language), lineCount(file.Content), len(file.Content), EstimateTokens(file.Content))
+
+	section := func(title string, items []string) {
+		if len(items) == 0 {
+			return
 		}
-		if results[i].FilePath != results[j].FilePath {
-			return results[i].FilePath < results[j].FilePath
+		fmt.Fprintf(&out, "\n%s:\n", title)
+		for _, item := range items {
+			fmt.Fprintf(&out, "  - %s\n", item)
 		}
-		return results[i].Line < results[j].Line
+	}
+	if contextType == "all" || contextType == "imports" {
+		section("Imports", file.Imports)
+	}
+	if contextType == "all" || contextType == "exports" {
+		section("Exports", file.Exports)
+	}
+	if contextType == "all" || contextType == "dependencies" {
+		section("Depends on (local files)", file.Resolved)
+		dependents := []string{}
+		for _, related := range i.GetRelated(file.Path, 1, "dependents") {
+			dependents = append(dependents, related.FilePath)
+		}
+		section("Used by", dependents)
+	}
+	if contextType == "all" && len(file.Symbols) > 0 {
+		out.WriteString("\nSymbols:\n")
+		for _, symbol := range file.Symbols {
+			fmt.Fprintf(&out, "  - %s %s (line %d)\n", symbol.Type, symbol.Name, symbol.Location.Line)
+		}
+	}
+	return out.String()
+}
+
+// Stats summarizes the indexed content.
+func (i *Indexer) Stats() IndexStats {
+	files := i.snapshotFiles()
+	stats := IndexStats{Files: len(files), Languages: make(map[string]int)}
+	all := make([]FileTokens, 0, len(files))
+	for _, file := range files {
+		tokens := EstimateTokens(file.Content)
+		stats.TotalBytes += int64(len(file.Content))
+		stats.TotalTokens += tokens
+		stats.Languages[LanguageName(file.Language)]++
+		all = append(all, FileTokens{Path: file.Path, Tokens: tokens})
+	}
+	sort.Slice(all, func(a, b int) bool {
+		if all[a].Tokens != all[b].Tokens {
+			return all[a].Tokens > all[b].Tokens
+		}
+		return all[a].Path < all[b].Path
 	})
-}
-
-func containsTerm(text, term string) bool {
-	return indexTerm(text, term) >= 0
-}
-
-// indexTerm finds a term on a word boundary. It also recognizes camelCase
-// boundaries, so "auth" matches authMiddleware but not author.
-func indexTerm(text, term string) int {
-	if term == "" || text == "" {
-		return -1
+	if len(all) > 5 {
+		all = all[:5]
 	}
-	if !isSimpleTerm(term) {
-		return strings.Index(strings.ToLower(text), strings.ToLower(term))
-	}
-	lowerText := strings.ToLower(text)
-	lowerTerm := strings.ToLower(term)
-	for offset := 0; offset <= len(lowerText)-len(lowerTerm); {
-		index := strings.Index(lowerText[offset:], lowerTerm)
-		if index < 0 {
-			return -1
-		}
-		start := offset + index
-		end := start + len(lowerTerm)
-		beforeOK := start == 0 || !isAlphaNumeric(text[start-1])
-		afterOK := end == len(text) || !isAlphaNumeric(text[end])
-		if start > 0 && isUpper(text[start]) && isUpper(text[start-1]) {
-			beforeOK = true
-		}
-		if end < len(text) && isUpper(text[end]) && (start == 0 || !isAlphaNumeric(text[start-1])) {
-			afterOK = true
-		}
-		if beforeOK && afterOK {
-			return start
-		}
-		offset = start + 1
-	}
-	return -1
+	stats.Largest = all
+	return stats
 }
 
-func isSimpleTerm(term string) bool {
-	for index := 0; index < len(term); index++ {
-		if !isAlphaNumeric(term[index]) {
-			return false
-		}
+// EstimateTokens approximates model tokens as one per four characters.
+func EstimateTokens(content string) int {
+	if content == "" {
+		return 0
 	}
-	return true
+	return (len([]rune(content)) + 3) / 4
 }
 
-func isAlphaNumeric(char byte) bool {
-	return char >= 'a' && char <= 'z' || char >= 'A' && char <= 'Z' || char >= '0' && char <= '9'
-}
-
-func isUpper(char byte) bool {
-	return char >= 'A' && char <= 'Z'
-}
-
-func lineAtOffset(content string, offset int) (int, string) {
-	if offset < 0 || offset > len(content) {
-		return 0, ""
+// LanguageName converts an index language key to a display name.
+func LanguageName(key string) string {
+	switch key {
+	case "go":
+		return "Go"
+	case "js":
+		return "JavaScript"
+	case "ts":
+		return "TypeScript"
+	case "py":
+		return "Python"
+	case "rs":
+		return "Rust"
+	case "":
+		return "Unknown"
+	default:
+		return key
 	}
-	line := 1 + strings.Count(content[:offset], "\n")
-	start := strings.LastIndex(content[:offset], "\n") + 1
-	end := strings.Index(content[offset:], "\n")
-	if end < 0 {
-		end = len(content)
-	} else {
-		end += offset
-	}
-	return line, strings.TrimSpace(content[start:end])
 }
 
-func convertSymbols(symbols []parser.Symbol) []graph.Symbol {
+func detectLanguage(filePath string) string {
+	switch strings.ToLower(path.Ext(filePath)) {
+	case ".go":
+		return "go"
+	case ".js", ".jsx", ".mjs", ".cjs":
+		return "js"
+	case ".ts", ".tsx", ".mts", ".cts":
+		return "ts"
+	case ".py":
+		return "py"
+	case ".rs":
+		return "rs"
+	default:
+		return ""
+	}
+}
+
+func convertSymbols(rel string, symbols []parser.Symbol) []graph.Symbol {
 	converted := make([]graph.Symbol, len(symbols))
-	for idx, symbol := range symbols {
-		converted[idx] = graph.Symbol{
+	for index, symbol := range symbols {
+		converted[index] = graph.Symbol{
 			Name: symbol.Name,
 			Type: symbol.Type,
 			Location: graph.Location{
-				File:      symbol.Location.File,
+				File:      rel,
 				Line:      symbol.Location.Line,
 				Column:    symbol.Location.Column,
 				EndLine:   symbol.Location.EndLine,
@@ -1091,195 +905,35 @@ func convertSymbols(symbols []parser.Symbol) []graph.Symbol {
 	return converted
 }
 
-func normalizeSearchLimit(limit int) int {
-	if limit <= 0 {
-		return 10
+func isBinary(content []byte) bool {
+	sample := content
+	if len(sample) > 8000 {
+		sample = sample[:8000]
 	}
-	if limit > maxSearchResults {
-		return maxSearchResults
-	}
-	return limit
+	return bytes.IndexByte(sample, 0) >= 0
 }
 
-func estimateTokens(content string) int {
+// looksMinified flags bundled or minified sources: large files whose average
+// line is far longer than hand-written code.
+func looksMinified(content []byte) bool {
+	if len(content) < 20000 {
+		return false
+	}
+	lines := bytes.Count(content, []byte{'\n'}) + 1
+	return len(content)/lines > 500
+}
+
+func lineCount(content string) int {
 	if content == "" {
 		return 0
 	}
-	return (len([]rune(content)) + 3) / 4
+	return strings.Count(content, "\n") + 1
 }
 
-func shouldSkipDir(name string) bool {
-	if strings.HasPrefix(name, ".") {
-		return true
-	}
-	switch name {
-	case "node_modules", "vendor", "__pycache__", "venv", "target", "dist", "build", "coverage":
-		return true
-	default:
-		return false
-	}
-}
-
-func detectLanguage(filePath string) string {
-	langMap := map[string]string{
-		".go":  "go",
-		".js":  "js",
-		".jsx": "js",
-		".ts":  "ts",
-		".tsx": "ts",
-		".mjs": "js",
-		".cjs": "js",
-		".py":  "py",
-		".rs":  "rs",
-	}
-	return langMap[strings.ToLower(filepath.Ext(filePath))]
-}
-
-type importResolver struct {
-	root       string
-	modulePath string
-	files      map[string]struct{}
-	dirs       map[string][]string
-}
-
-func newImportResolver(root string, files []graph.FileSnapshot) *importResolver {
-	resolver := &importResolver{
-		root:  root,
-		files: make(map[string]struct{}, len(files)),
-		dirs:  make(map[string][]string),
-	}
+func mapValues(files map[string]graph.FileSnapshot) []graph.FileSnapshot {
+	values := make([]graph.FileSnapshot, 0, len(files))
 	for _, file := range files {
-		resolver.files[file.Path] = struct{}{}
-		dir := path.Dir(file.Path)
-		resolver.dirs[dir] = append(resolver.dirs[dir], file.Path)
+		values = append(values, file)
 	}
-	for dir := range resolver.dirs {
-		sort.Strings(resolver.dirs[dir])
-	}
-	if data, err := os.ReadFile(filepath.Join(root, "go.mod")); err == nil {
-		for _, line := range strings.Split(string(data), "\n") {
-			fields := strings.Fields(line)
-			if len(fields) == 2 && fields[0] == "module" {
-				resolver.modulePath = fields[1]
-				break
-			}
-		}
-	}
-	return resolver
-}
-
-func (r *importResolver) resolve(from, language string, imports []string) []string {
-	resolved := make(map[string]bool)
-	for _, imported := range imports {
-		for _, candidate := range r.resolveOne(from, language, imported) {
-			if candidate != from {
-				resolved[candidate] = true
-			}
-		}
-	}
-	result := make([]string, 0, len(resolved))
-	for candidate := range resolved {
-		result = append(result, candidate)
-	}
-	sort.Strings(result)
-	return result
-}
-
-func (r *importResolver) resolveOne(from, language, imported string) []string {
-	imported = strings.TrimSpace(imported)
-	if imported == "" {
-		return nil
-	}
-	switch language {
-	case "go":
-		if r.modulePath != "" && (imported == r.modulePath || strings.HasPrefix(imported, r.modulePath+"/")) {
-			dir := strings.TrimPrefix(strings.TrimPrefix(imported, r.modulePath), "/")
-			return r.filesInDir(dir, ".go")
-		}
-	case "js", "ts":
-		if strings.HasPrefix(imported, ".") {
-			return r.candidates(path.Join(path.Dir(from), imported))
-		}
-		if strings.HasPrefix(imported, "@/") {
-			return r.candidates(path.Join("src", strings.TrimPrefix(imported, "@/")))
-		}
-	case "py":
-		if strings.HasPrefix(imported, ".") {
-			level := len(imported) - len(strings.TrimLeft(imported, "."))
-			baseDir := path.Dir(from)
-			for level > 1 {
-				baseDir = path.Dir(baseDir)
-				level--
-			}
-			remainder := strings.TrimLeft(imported, ".")
-			remainder = strings.ReplaceAll(remainder, ".", "/")
-			if remainder == "" {
-				return nil
-			}
-			return r.candidates(path.Join(baseDir, remainder))
-		}
-		return r.candidates(strings.ReplaceAll(imported, ".", "/"))
-	case "rs":
-		switch {
-		case strings.HasPrefix(imported, "crate::"):
-			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "crate::"), "::", "/")
-			parts := strings.Split(remainder, "/")
-			candidates := make([]string, 0)
-			for length := len(parts); length > 0; length-- {
-				base := path.Join("src", strings.Join(parts[:length], "/"))
-				candidates = append(candidates, r.candidates(base)...)
-				candidates = append(candidates, r.candidates(path.Join(base, "mod"))...)
-			}
-			return candidates
-		case strings.HasPrefix(imported, "self::"):
-			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "self::"), "::", "/")
-			return r.candidates(path.Join(path.Dir(from), remainder))
-		case strings.HasPrefix(imported, "super::"):
-			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "super::"), "::", "/")
-			return r.candidates(path.Join(path.Dir(path.Dir(from)), remainder))
-		case strings.HasPrefix(imported, "mod:"):
-			name := strings.TrimPrefix(imported, "mod:")
-			base := path.Join(path.Dir(from), name)
-			return append(r.candidates(base), r.candidates(path.Join(base, "mod"))...)
-		}
-	}
-	return nil
-}
-
-func (r *importResolver) candidates(base string) []string {
-	base = path.Clean(strings.TrimPrefix(base, "/"))
-	if base == "." || strings.HasPrefix(base, "../") {
-		return nil
-	}
-	if _, ok := r.files[base]; ok {
-		return []string{base}
-	}
-	extensions := []string{".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".rs"}
-	for _, ext := range extensions {
-		candidate := base + ext
-		if _, ok := r.files[candidate]; ok {
-			return []string{candidate}
-		}
-	}
-	for _, ext := range extensions {
-		candidate := path.Join(base, "index"+ext)
-		if _, ok := r.files[candidate]; ok {
-			return []string{candidate}
-		}
-	}
-	return r.filesInDir(base, "")
-}
-
-func (r *importResolver) filesInDir(dir, extension string) []string {
-	files := r.dirs[path.Clean(dir)]
-	if extension == "" {
-		return append([]string(nil), files...)
-	}
-	result := make([]string, 0)
-	for _, file := range files {
-		if strings.HasSuffix(file, extension) {
-			result = append(result, file)
-		}
-	}
-	return result
+	return values
 }

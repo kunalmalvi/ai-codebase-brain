@@ -6,16 +6,17 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
-	"github.com/codebase-brain/internal/config"
-	"github.com/codebase-brain/internal/git"
-	"github.com/codebase-brain/internal/indexer"
-	"github.com/codebase-brain/internal/logger"
-	"github.com/codebase-brain/internal/monorepo"
-	"github.com/codebase-brain/internal/project"
-	"github.com/codebase-brain/internal/session"
-	"github.com/codebase-brain/internal/smartsearch"
-	"github.com/codebase-brain/internal/token"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/git"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/monorepo"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/project"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/session"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/smartsearch"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/token"
 )
 
 const maxToolFileBytes = 5 << 20
@@ -76,13 +77,24 @@ func Initialize(cfgInput *config.Config) error {
 		_ = newIndexer.Close()
 		return fmt.Errorf("failed to initialize sessions: %w", err)
 	}
-	newProjectIndex, projectErr := project.NewIndex(filepath.Join(cfgCopy.ProjectPath, ".ai-coder-context"))
-	if projectErr != nil {
-		logger.Warn("project history is unavailable: %v", projectErr)
+
+	historyDir := cfgCopy.HistoryDir
+	if historyDir == "" {
+		if historyDir, err = project.DefaultDir(); err != nil {
+			logger.Warn("project history is unavailable: %v", err)
+		}
 	}
+	var newProjectIndex *project.Index
+	if historyDir != "" {
+		if newProjectIndex, err = project.NewIndex(historyDir); err != nil {
+			logger.Warn("project history is unavailable: %v", err)
+			newProjectIndex = nil
+		}
+	}
+
 	newGitAnalyzer, gitErr := git.NewGitAnalyzer(cfgCopy.ProjectPath)
 	if gitErr != nil {
-		logger.Info("git integration disabled: %v", gitErr)
+		logger.Info("git tools disabled: %v", gitErr)
 		newGitAnalyzer = nil
 	}
 
@@ -102,10 +114,26 @@ func Initialize(cfgInput *config.Config) error {
 	return nil
 }
 
+// WarmUp scans the project in the background so the first query is fast. It
+// is optional: every query refreshes the index on demand.
+func WarmUp() {
+	index := getIndexer()
+	if index == nil {
+		return
+	}
+	go func() {
+		started := time.Now()
+		if err := index.EnsureFresh(-1); err != nil {
+			logger.Warn("initial scan failed: %v", err)
+			return
+		}
+		logger.Info("index ready: %d files (%s)", index.NodeCount(), time.Since(started).Round(time.Millisecond))
+		recordIndex(index)
+	}()
+}
+
 func Indexer() *indexer.Indexer {
-	runtimeMu.RLock()
-	defer runtimeMu.RUnlock()
-	return idx
+	return getIndexer()
 }
 
 func CurrentConfig() config.Config {
@@ -131,26 +159,47 @@ func Close() error {
 	sessMgr = nil
 	gitAnalyzer = nil
 	projectIndex = nil
+	cfg = nil
 	runtimeReady = false
 	return err
 }
 
-func resolveProjectPath(input string, mustExist bool) (string, string, error) {
-	runtimeMu.RLock()
-	base := ""
-	if cfg != nil {
-		base = cfg.ProjectPath
+// freshIndexer returns the indexer after bringing it up to date with the
+// files on disk, subject to the configured refresh interval.
+func freshIndexer() (*indexer.Indexer, error) {
+	index := getIndexer()
+	if index == nil {
+		return nil, fmt.Errorf("indexer not initialized")
 	}
-	runtimeMu.RUnlock()
-	if base == "" {
+	if err := index.EnsureFresh(CurrentConfig().RefreshInterval); err != nil {
+		return nil, fmt.Errorf("failed to refresh the index: %w", err)
+	}
+	return index, nil
+}
+
+func recordIndex(index *indexer.Indexer) {
+	projects := getProjectIndex()
+	if projects == nil || index == nil {
+		return
+	}
+	if err := projects.RecordIndex(index.Root(), detectLanguage(index.Root()), index.NodeCount()); err != nil {
+		logger.Debug("failed to update project history: %v", err)
+	}
+}
+
+// resolveProjectPath turns user input into an absolute path inside the
+// project and its project-relative form. With mustExist, symlinks are
+// resolved and must also stay inside the project.
+func resolveProjectPath(input string, mustExist bool) (string, string, error) {
+	base := CurrentConfig().ProjectPath
+	if !isInitialized() {
 		return "", "", fmt.Errorf("runtime is not initialized")
 	}
-
 	candidate := strings.TrimSpace(input)
 	if candidate == "" {
 		candidate = base
 	} else if !filepath.IsAbs(candidate) {
-		candidate = filepath.Join(base, candidate)
+		candidate = filepath.Join(base, filepath.FromSlash(candidate))
 	}
 	candidate = filepath.Clean(candidate)
 	rel, err := filepath.Rel(base, candidate)
@@ -160,7 +209,6 @@ func resolveProjectPath(input string, mustExist bool) (string, string, error) {
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return "", "", fmt.Errorf("path must stay within the project: %s", input)
 	}
-
 	if mustExist {
 		resolvedBase, err := filepath.EvalSymlinks(base)
 		if err != nil {
@@ -168,6 +216,9 @@ func resolveProjectPath(input string, mustExist bool) (string, string, error) {
 		}
 		resolvedCandidate, err := filepath.EvalSymlinks(candidate)
 		if err != nil {
+			if os.IsNotExist(err) {
+				return "", "", fmt.Errorf("no such file or directory: %s", input)
+			}
 			return "", "", err
 		}
 		resolvedRel, err := filepath.Rel(resolvedBase, resolvedCandidate)
@@ -204,22 +255,10 @@ func readProjectFile(filePath string) (string, string, string, error) {
 	return absolute, relative, string(data), nil
 }
 
-func requireIndexer() error {
+func isInitialized() bool {
 	runtimeMu.RLock()
 	defer runtimeMu.RUnlock()
-	if !runtimeReady || idx == nil {
-		return fmt.Errorf("indexer not initialized")
-	}
-	return nil
-}
-
-func requireSessions() error {
-	runtimeMu.RLock()
-	defer runtimeMu.RUnlock()
-	if !runtimeReady || sessMgr == nil {
-		return fmt.Errorf("session manager not initialized")
-	}
-	return nil
+	return runtimeReady
 }
 
 func detectLanguage(projectPath string) string {
@@ -228,18 +267,20 @@ func detectLanguage(projectPath string) string {
 		language string
 	}{
 		{"go.mod", "Go"},
-		{"package.json", "JavaScript/TypeScript"},
 		{"Cargo.toml", "Rust"},
 		{"pyproject.toml", "Python"},
 		{"requirements.txt", "Python"},
+		{"setup.py", "Python"},
+		{"tsconfig.json", "TypeScript"},
+		{"package.json", "JavaScript"},
 		{"pom.xml", "Java"},
+		{"build.gradle", "Java"},
 		{"Gemfile", "Ruby"},
 		{"*.csproj", "C#"},
 	}
 	for _, indicator := range indicators {
 		if strings.Contains(indicator.pattern, "*") {
-			matches, _ := filepath.Glob(filepath.Join(projectPath, indicator.pattern))
-			if len(matches) > 0 {
+			if matches, _ := filepath.Glob(filepath.Join(projectPath, indicator.pattern)); len(matches) > 0 {
 				return indicator.language
 			}
 			continue
@@ -250,6 +291,7 @@ func detectLanguage(projectPath string) string {
 	}
 	return "Unknown"
 }
+
 func getIndexer() *indexer.Indexer {
 	runtimeMu.RLock()
 	defer runtimeMu.RUnlock()

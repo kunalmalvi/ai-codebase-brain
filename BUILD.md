@@ -1,230 +1,121 @@
-# Codebase Brain - Build Guide
+# Build Guide
 
-Instructions for building Codebase Brain on various platforms.
+## Requirements
 
----
+- Go 1.23 or later (`go version`)
+- Git (optional at build time; used by `make` to stamp the version)
 
-## Prerequisites
+The server is pure Go, so builds need no C compiler and cross-compile from any platform.
 
-- **Go 1.23+** - Download from https://go.dev/dl/
-
-Verify installation:
-```bash
-go version
-# Should show: go1.23.x
-```
-
----
-
-## Quick Build
+## Build for this machine
 
 ```bash
-# Clone the repository
-git clone https://github.com/your-repo/codebase-brain.git
-cd codebase-brain
-
-# Download dependencies
-go mod download
-
-# Build for current platform
-go build -o codebase-brain ./cmd/server
-
-# Run
-./codebase-brain
+git clone https://github.com/kunalmalvi/ai-codebase-brain.git
+cd ai-codebase-brain
+make build
+./ai-codebase-brain --version
 ```
 
----
-
-## Build Targets
-
-Using the included Makefile:
-
-| Target | Description |
-|--------|-------------|
-| `make build` | Build for current OS |
-| `make all` | Build for all platforms |
-| `make clean` | Remove build artifacts |
-| `make test` | Run tests |
-| `make install` | Install to $GOPATH/bin |
-
----
-
-## Manual Builds
-
-### Windows
-
-```powershell
-# AMD64 (x86-64)
-GOOS=windows GOARCH=amd64 go build -o codebase-brain.exe ./cmd/server
-
-# ARM64
-GOOS=windows GOARCH=arm64 go build -o codebase-brain-arm64.exe ./cmd/server
-```
-
-### macOS
+Without `make`:
 
 ```bash
-# AMD64 (Intel)
-GOOS=darwin GOARCH=amd64 go build -o codebase-brain-darwin-amd64 ./cmd/server
-
-# ARM64 (Apple Silicon)
-GOOS=darwin GOARCH=arm64 go build -o codebase-brain-darwin-arm64 ./cmd/server
+go build -o ai-codebase-brain ./cmd/ai-codebase-brain
 ```
 
-### Linux
+Install into `$(go env GOPATH)/bin`:
 
 ```bash
-# AMD64
-GOOS=linux GOARCH=amd64 go build -o codebase-brain-linux-amd64 ./cmd/server
-
-# ARM64
-GOOS=linux GOARCH=arm64 go build -o codebase-brain-linux-arm64 ./cmd/server
-```
-
----
-
-## Build Scripts
-
-### Windows (PowerShell)
-
-```powershell
-./build.ps1
-```
-
-This produces:
-- `dist/codebase-brain-1.0.0-windows-amd64.exe`
-
-### macOS/Linux (Bash)
-
-```bash
-./build.sh
-```
-
-This produces:
-- `dist/codebase-brain-1.0.0-darwin-amd64`
-- `dist/codebase-brain-1.0.0-darwin-arm64`
-- `dist/codebase-brain-1.0.0-linux-amd64`
-- `dist/codebase-brain-1.0.0-linux-arm64`
-
----
-
-## Cross-Compilation
-
-Build for all platforms from one machine:
-
-```bash
-# Using build.sh
-./build.sh
-
-# Or manually:
-GOOS=darwin GOARCH=amd64 go build -o dist/codebase-brain-darwin-amd64 ./cmd/server
-GOOS=darwin GOARCH=arm64 go build -o dist/codebase-brain-darwin-arm64 ./cmd/server
-GOOS=linux GOARCH=amd64 go build -o dist/codebase-brain-linux-amd64 ./cmd/server
-GOOS=linux GOARCH=arm64 go build -o dist/codebase-brain-linux-arm64 ./cmd/server
-GOOS=windows GOARCH=amd64 go build -o dist/codebase-brain-windows-amd64.exe ./cmd/server
-```
-
----
-
-## Installation
-
-### Local Installation
-
-```bash
-# Move to PATH
-cp codebase-brain /usr/local/bin/
-
-# Or install via make
 make install
+# or, without cloning:
+go install github.com/kunalmalvi/ai-codebase-brain/cmd/ai-codebase-brain@latest
 ```
 
-### Verification
+## Make targets
+
+| Target | What it does |
+|--------|--------------|
+| `make build` | Build `./ai-codebase-brain` for the current platform |
+| `make install` | `go install` with the version stamped |
+| `make test` | `go test ./...` |
+| `make race` | Tests with the race detector |
+| `make vet` | `go vet ./...` |
+| `make check` | `vet`, `test`, and `race` |
+| `make all` | Release builds for Windows, macOS, and Linux into `dist/` |
+| `make windows`, `make macos`, `make linux` | Release builds for one OS (amd64 and arm64) |
+| `make clean` | Remove `dist/` and the local binary |
+
+## Release builds
 
 ```bash
-codebase-brain --help
+./build.sh                    # macOS / Linux
+.\build.ps1                   # Windows PowerShell
+VERSION=1.2.0 ./build.sh      # set the version explicitly
+.\build.ps1 -Version 1.2.0
 ```
 
----
+Both scripts build for windows, darwin, and linux on amd64 and arm64, and write:
 
-## Build Options
+```
+dist/ai-codebase-brain-<version>-<os>-<arch>[.exe]
+```
 
-### Build with Tags
+## Versioning
+
+The version shown by `--version` and reported to MCP clients comes from `main.version`. The Makefile and build scripts set it with:
 
 ```bash
-# Enable debug symbols
-go build -tags debug -o codebase-brain ./cmd/server
-
-# Use different config
-go build -o codebase-brain -ldflags="-s -w" ./cmd/server
+go build -ldflags "-X main.version=1.2.0" -o ai-codebase-brain ./cmd/ai-codebase-brain
 ```
 
-### Version Info
+By default they use `git describe --tags --always --dirty`.
 
-The version is set in `cmd/server/main.go`:
-```go
-s := server.NewMCPServer(
-    "Codebase Brain",
-    "1.0.0",  // Version
-    // ...
-)
-```
+## Manual cross-compilation
 
-Update version during build:
 ```bash
-VERSION=2.0.0 go build -o codebase-brain ./cmd/server
+GOOS=linux   GOARCH=amd64 go build -o dist/ai-codebase-brain-linux-amd64 ./cmd/ai-codebase-brain
+GOOS=darwin  GOARCH=arm64 go build -o dist/ai-codebase-brain-darwin-arm64 ./cmd/ai-codebase-brain
+GOOS=windows GOARCH=amd64 go build -o dist/ai-codebase-brain-windows-amd64.exe ./cmd/ai-codebase-brain
 ```
 
----
+## Docker
+
+A container is useful when a client runs servers through Docker. Mount the project and pass it with `--project`:
+
+```dockerfile
+FROM golang:1.23-alpine AS build
+WORKDIR /src
+COPY . .
+RUN CGO_ENABLED=0 go build -ldflags "-s -w" -o /out/ai-codebase-brain ./cmd/ai-codebase-brain
+
+FROM alpine:3.20
+RUN apk add --no-cache git
+COPY --from=build /out/ai-codebase-brain /usr/local/bin/ai-codebase-brain
+ENTRYPOINT ["ai-codebase-brain"]
+```
+
+```bash
+docker build -t ai-codebase-brain .
+docker run --rm -i -v "$PWD:/project" -e HISTORY_DIR=/project/.ai-coder-context/history \
+  ai-codebase-brain --project /project
+```
+
+`-i` keeps stdin open, which the stdio transport needs. Without `HISTORY_DIR` pointing at a mounted path, cross-project history is lost when the container exits.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push and pull request, on Linux, macOS, and Windows:
+
+1. `go mod verify`
+2. `go build ./...`
+3. `go vet ./...`
+4. `go test ./...` (plus `go test -race ./...` on Linux)
+5. a smoke test that builds the binary and checks `--version` and that `--list-tools` prints 31 tools
 
 ## Troubleshooting
 
-### Go Not Found
-
-Ensure Go is in your PATH:
-```bash
-export PATH=$PATH:/usr/local/go/bin
-```
-
-### Architecture Not Supported
-
-Some older systems don't support certain architectures. Use:
-- `GOARCH=amd64` for 64-bit x86
-- `GOARCH=386` for 32-bit x86
-
-### Cross-Compilation Errors
-
-Some systems need CGO for certain features:
-```bash
-CGO_ENABLED=0 go build ...
-```
-
----
-
-## Output
-
-Build produces a single executable:
-- **Windows**: `codebase-brain.exe`
-- **macOS/Linux**: `codebase-brain`
-
-No additional dependencies required - static binary.
-
----
-
-## Docker Build
-
-```dockerfile
-FROM golang:1.23-alpine AS builder
-WORKDIR /app
-COPY . .
-RUN go build -o codebase-brain ./cmd/server
-
-FROM alpine:latest
-COPY --from=builder /app/codebase-brain /usr/local/bin/
-ENTRYPOINT ["codebase-brain"]
-```
-
-Build and run:
-```bash
-docker build -t codebase-brain .
-docker run -v $(pwd):/project -e PROJECT_PATH=/project codebase-brain
-```
+| Problem | Fix |
+|---------|-----|
+| `go: command not found` | Install Go and add its `bin` directory to `PATH` |
+| `go.mod requires go >= 1.23` | Upgrade Go |
+| `go install` puts the binary somewhere unexpected | It goes to `$GOBIN`, or `$(go env GOPATH)/bin` when `GOBIN` is unset |
+| macOS blocks a downloaded binary | `xattr -d com.apple.quarantine ./ai-codebase-brain` |

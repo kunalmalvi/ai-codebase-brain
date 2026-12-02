@@ -70,7 +70,8 @@ var refactorings = []struct {
 	},
 	{
 		Name:        "NullCheck",
-		Regex:       regexp.MustCompile(`(if\s+.*==\s*null|if\s+.*!=\s*null|if\s+.*nil)`),
+		// Only languages with null; explicit nil checks are idiomatic Go.
+		Regex:       regexp.MustCompile(`if\s*\(?.*[!=]==?\s*null\b`),
 		Title:       "Explicit Null Check",
 		Description: "Consider using Option/Result type for safer null handling",
 		Type:        "null safety",
@@ -143,14 +144,14 @@ func (d *RefactoringDetector) checkComplexityMetrics(content string, lines []str
 		}
 	}
 
-	// Cyclomatic complexity
-	complexity := branchCount + 1
-	if complexity > 20 {
+	// File-level branch density: flag files where more than one line in six
+	// is a branch, which usually means deeply conditional code.
+	if branchCount > 40 && branchCount*6 > len(lines) {
 		results = append(results, Refactoring{
 			Type:        "complexity",
-			Severity:    "warning",
-			Title:       "High Cyclomatic Complexity",
-			Description: "Function has high complexity (consider splitting)",
+			Severity:    "suggestion",
+			Title:       "High Branch Density",
+			Description: fmt.Sprintf("%d branches in %d lines; consider splitting conditional logic into smaller functions", branchCount, len(lines)),
 			Line:        1,
 		})
 	}

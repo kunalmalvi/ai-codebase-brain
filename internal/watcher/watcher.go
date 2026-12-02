@@ -8,8 +8,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/codebase-brain/internal/indexer"
-	"github.com/codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
 	"github.com/fsnotify/fsnotify"
 )
 
@@ -190,10 +190,20 @@ func (w *FileWatcher) processBatch(batch map[string]fsnotify.Op) {
 	}
 }
 
-func (w *FileWatcher) addTree(root string) error {
-	return filepath.WalkDir(root, func(filePath string, entry fs.DirEntry, err error) error {
+// addTree watches dir and its subdirectories. Failing to watch a
+// subdirectory (for example when the OS watch limit is reached) is logged and
+// skipped; queries still rescan the project, so the index stays correct.
+func (w *FileWatcher) addTree(dir string) error {
+	w.mu.Lock()
+	root := w.root
+	w.mu.Unlock()
+	warned := false
+	return filepath.WalkDir(dir, func(filePath string, entry fs.DirEntry, err error) error {
 		if err != nil {
-			return err
+			if filePath == dir {
+				return err
+			}
+			return filepath.SkipDir
 		}
 		if !entry.IsDir() {
 			return nil
@@ -201,7 +211,17 @@ func (w *FileWatcher) addTree(root string) error {
 		if shouldIgnore(root, filePath) {
 			return filepath.SkipDir
 		}
-		return w.watcher.Add(filePath)
+		if err := w.watcher.Add(filePath); err != nil {
+			if filePath == root {
+				return err
+			}
+			if !warned {
+				logger.Warn("not watching some directories (%v); changes there are picked up on the next query", err)
+				warned = true
+			}
+			return filepath.SkipDir
+		}
+		return nil
 	})
 }
 
@@ -224,9 +244,8 @@ func shouldIgnore(root, filePath string) bool {
 		return true
 	}
 	for _, part := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
-		if part == ".git" || part == ".ai-coder-context" || part == "node_modules" ||
-			part == "vendor" || part == "__pycache__" || part == "target" ||
-			part == "dist" || part == "build" {
+		// Hidden directories include .git and the server's own data directory.
+		if strings.HasPrefix(part, ".") || part == "node_modules" || part == "vendor" || part == "__pycache__" {
 			return true
 		}
 	}
@@ -235,7 +254,7 @@ func shouldIgnore(root, filePath string) bool {
 
 func isIndexable(filePath string) bool {
 	switch strings.ToLower(filepath.Ext(filePath)) {
-	case ".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".py", ".rs":
+	case ".go", ".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs", ".mts", ".cts", ".py", ".rs":
 		return true
 	default:
 		return false

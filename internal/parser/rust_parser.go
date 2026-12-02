@@ -29,6 +29,10 @@ func (p *RustParser) ParseFile(path string) (*ParseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", path, err)
 	}
+	return p.ParseSource(path, content)
+}
+
+func (p *RustParser) ParseSource(path string, content []byte) (*ParseResult, error) {
 	result := &ParseResult{
 		File:     path,
 		Language: "rust",

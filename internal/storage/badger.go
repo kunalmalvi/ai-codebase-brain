@@ -6,13 +6,12 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"os"
-	"path/filepath"
 	"sort"
 	"sync"
 	"time"
 
-	"github.com/codebase-brain/internal/graph"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/datadir"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
 	"github.com/dgraph-io/badger/v4"
 )
 
@@ -44,11 +43,19 @@ type legacySnapshot struct {
 }
 
 func NewBadgerStorage(projectPath string) (*BadgerStorage, error) {
-	dir := filepath.Join(projectPath, ".ai-coder-context", "index")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
+	dir, err := datadir.Ensure(projectPath, "index")
+	if err != nil {
 		return nil, fmt.Errorf("failed to create storage dir: %w", err)
 	}
-	opts := badger.DefaultOptions(dir).WithLogger(nil)
+	// Badger's defaults target large databases (64 MiB memtables x5 and a
+	// 256 MiB block cache). A code index is small, so keep the footprint low.
+	opts := badger.DefaultOptions(dir).
+		WithLogger(nil).
+		WithMemTableSize(8 << 20).
+		WithNumMemtables(2).
+		WithBlockCacheSize(16 << 20).
+		WithValueLogFileSize(64 << 20).
+		WithNumCompactors(2)
 	db, err := badger.Open(opts)
 	if err != nil {
 		return nil, fmt.Errorf("failed to open index database: %w", err)
@@ -277,6 +284,8 @@ func (s *BadgerStorage) CleanupLegacySnapshots(projectID string) error {
 	defer s.mu.Unlock()
 	return s.deleteOldGenerations(projectID, "")
 }
+
+func (s *BadgerStorage) Persistent() bool { return true }
 
 func (s *BadgerStorage) Close() error {
 	s.closeOnce.Do(func() {

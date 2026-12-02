@@ -1,4 +1,4 @@
-module github.com/codebase-brain
+module github.com/kunalmalvi/ai-codebase-brain
 
 go 1.23
 

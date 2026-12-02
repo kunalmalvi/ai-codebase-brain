@@ -6,11 +6,17 @@ on:
       - main
       - 'fix/**'
       - 'feature/**'
+      - 'improve/**'
   pull_request:
 
 jobs:
-  build-and-test:
-    runs-on: ubuntu-latest
+  test:
+    name: test (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
     steps:
       - name: Check out repository
         uses: actions/checkout@v4
@@ -21,14 +27,25 @@ jobs:
           go-version-file: go.mod
           cache: true
 
+      - name: Verify modules
+        run: go mod verify
+
       - name: Build
         run: go build ./...
 
-      - name: Test
-        run: go test ./...
-
-      - name: Race test
-        run: go test -race ./...
-
       - name: Vet
         run: go vet ./...
+
+      - name: Test
+        run: go test -count=1 ./...
+
+      - name: Race test
+        if: runner.os == 'Linux'
+        run: go test -race -count=1 ./...
+
+      - name: Smoke-test the binary
+        shell: bash
+        run: |
+          go build -o brain ./cmd/ai-codebase-brain
+          ./brain --version
+          test "$(./brain --list-tools | wc -l | tr -d ' ')" = "31"

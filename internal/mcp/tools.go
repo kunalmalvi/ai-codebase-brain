@@ -1,317 +1,198 @@
 package mcp
 
 import (
-	"github.com/codebase-brain/internal/config"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/config"
 	"github.com/mark3labs/mcp-go/mcp"
 	"github.com/mark3labs/mcp-go/server"
 )
 
+// Instructions is sent to MCP clients during initialization to explain how
+// the tools fit together.
+const Instructions = `AI Codebase Brain indexes the project's Go, JavaScript, TypeScript, Python, and Rust sources and keeps the index current automatically (no need to call index_project before searching).
+
+Suggested workflow:
+- Starting a task: call get_task_context with a short task description (and file_path if one file is central). It returns the most relevant code packed into a token budget.
+- Finding code: search_codebase for identifiers or phrases, semantic_search for concepts such as "authentication" or "caching".
+- Understanding a file: get_file_context (imports, dependents, symbols, recent commits) and get_related_files.
+- History: get_diff with to="WORKTREE" shows uncommitted changes; get_file_history and search_commits explain why code changed.
+- Continuity: create_session/add_message/get_conversation_history persist notes across restarts.
+
+Paths may be absolute or relative to the project root and must stay inside the project.`
+
+type toolSpec struct {
+	tool    mcp.Tool
+	handler server.ToolHandlerFunc
+}
+
+// RegisterTools initializes the runtime (if needed) and adds every tool.
 func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 	if err := Initialize(cfg); err != nil {
 		return err
 	}
-	searchTool := mcp.NewTool("search_codebase",
-		mcp.WithDescription("Search the codebase for files matching a pattern or content query"),
-		mcp.WithString("query",
-			mcp.Required(),
-			mcp.Description("Search query: a file pattern or content to find"),
-		),
-		mcp.WithString("scope",
-			mcp.Description("Directory scope to limit the search"),
-		),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of results to return"),
-		),
-	)
-
-	getRelatedTool := mcp.NewTool("get_related_files",
-		mcp.WithDescription("Get files related to a given file based on imports and dependencies"),
-		mcp.WithString("file_path",
-			mcp.Required(),
-			mcp.Description("Path to the file to find related files for"),
-		),
-		mcp.WithNumber("depth",
-			mcp.Description("Depth of dependency traversal (default: 2)"),
-		),
-	)
-
-	getProjectGraphTool := mcp.NewTool("get_project_graph",
-		mcp.WithDescription("Get an overview of the project structure and dependencies"),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of nodes to return"),
-		),
-	)
-
-	indexProjectTool := mcp.NewTool("index_project",
-		mcp.WithDescription("Trigger a re-index of the project to update the codebase graph"),
-		mcp.WithString("path",
-			mcp.Description("Project path to index (defaults to configured path)"),
-		),
-	)
-
-	getFileContextTool := mcp.NewTool("get_file_context",
-		mcp.WithDescription("Get relevant context for a specific file including its dependencies and recent changes"),
-		mcp.WithString("file_path",
-			mcp.Required(),
-			mcp.Description("Path to the file to get context for"),
-		),
-		mcp.WithString("context_type",
-			mcp.Description("Type of context: 'dependencies', 'all', 'imports', 'exports'"),
-		),
-	)
-
-	// Session management tools
-	createSessionTool := mcp.NewTool("create_session",
-		mcp.WithDescription("Create a new conversation session for this project"),
-		mcp.WithString("project_id",
-			mcp.Description("Project identifier (defaults to project path)"),
-		),
-	)
-
-	getSessionTool := mcp.NewTool("get_session",
-		mcp.WithDescription("Get a session by ID"),
-		mcp.WithString("session_id",
-			mcp.Required(),
-			mcp.Description("Session ID to retrieve"),
-		),
-	)
-
-	listSessionsTool := mcp.NewTool("list_sessions",
-		mcp.WithDescription("List all sessions for this project"),
-	)
-
-	addMessageTool := mcp.NewTool("add_message",
-		mcp.WithDescription("Add a message to a session"),
-		mcp.WithString("session_id",
-			mcp.Required(),
-			mcp.Description("Session ID to add message to"),
-		),
-		mcp.WithString("role",
-			mcp.Required(),
-			mcp.Description("Role: 'user' or 'assistant'"),
-		),
-		mcp.WithString("content",
-			mcp.Required(),
-			mcp.Description("Message content"),
-		),
-	)
-
-	getConversationHistoryTool := mcp.NewTool("get_conversation_history",
-		mcp.WithDescription("Get the conversation history for a session"),
-		mcp.WithString("session_id",
-			mcp.Required(),
-			mcp.Description("Session ID to get history from"),
-		),
-	)
-
-	s.AddTool(searchTool, handleSearch)
-	s.AddTool(getRelatedTool, handleGetRelated)
-	s.AddTool(getProjectGraphTool, handleGetProjectGraph)
-	s.AddTool(indexProjectTool, handleIndexProject)
-	s.AddTool(getFileContextTool, handleGetFileContext)
-	s.AddTool(createSessionTool, handleCreateSession)
-	s.AddTool(getSessionTool, handleGetSession)
-	s.AddTool(listSessionsTool, handleListSessions)
-	s.AddTool(addMessageTool, handleAddMessage)
-	s.AddTool(getConversationHistoryTool, handleGetConversationHistory)
-
-	// Token optimization tools
-	estimateTokensTool := mcp.NewTool("estimate_tokens",
-		mcp.WithDescription("Estimate token count for a given text"),
-		mcp.WithString("text",
-			mcp.Required(),
-			mcp.Description("Text to estimate tokens for"),
-		),
-	)
-
-	optimizeContextTool := mcp.NewTool("optimize_context",
-		mcp.WithDescription("Compress text and enforce a strict token budget"),
-		mcp.WithString("text",
-			mcp.Required(),
-			mcp.Description("Text to optimize"),
-		),
-		mcp.WithNumber("max_tokens",
-			mcp.Description("Maximum tokens allowed (default: 32000)"),
-		),
-	)
-
-	getTokenStatsTool := mcp.NewTool("get_token_stats",
-		mcp.WithDescription("Get token usage statistics for the project"),
-	)
-
-	s.AddTool(estimateTokensTool, handleEstimateTokens)
-	s.AddTool(optimizeContextTool, handleOptimizeContext)
-	s.AddTool(getTokenStatsTool, handleGetTokenStats)
-
-	// Monorepo tools
-	detectMonorepoTool := mcp.NewTool("detect_monorepo",
-		mcp.WithDescription("Detect if the project is a monorepo and list sub-projects"),
-		mcp.WithString("path",
-			mcp.Description("Project path to analyze (defaults to configured path)"),
-		),
-	)
-
-	getProjectInfoTool := mcp.NewTool("get_project_info",
-		mcp.WithDescription("Get information about a specific sub-project in a monorepo"),
-		mcp.WithString("path",
-			mcp.Required(),
-			mcp.Description("Path to the sub-project"),
-		),
-	)
-
-	s.AddTool(detectMonorepoTool, handleDetectMonorepo)
-	s.AddTool(getProjectInfoTool, handleGetProjectInfo)
-
-	// Smart search tools
-	analyzeCodeTool := mcp.NewTool("analyze_code",
-		mcp.WithDescription("Analyze code for patterns, issues, complexity, and refactoring opportunities"),
-		mcp.WithString("file_path",
-			mcp.Required(),
-			mcp.Description("Path to the file to analyze"),
-		),
-		mcp.WithBoolean("include_patterns",
-			mcp.Description("Include pattern detection (security, code quality)"),
-		),
-		mcp.WithBoolean("include_summary",
-			mcp.Description("Include code summarization"),
-		),
-	)
-
-	semanticSearchTool := mcp.NewTool("semantic_search",
-		mcp.WithDescription("Search code semantically by concept or feature"),
-		mcp.WithString("query",
-			mcp.Required(),
-			mcp.Description("Search query (e.g., 'authentication', 'database', 'async')"),
-		),
-		mcp.WithString("file_path",
-			mcp.Description("Limit search to specific file"),
-		),
-	)
-
-	getCodeSummaryTool := mcp.NewTool("get_code_summary",
-		mcp.WithDescription("Get a structured static-analysis summary of a code file"),
-		mcp.WithString("file_path",
-			mcp.Required(),
-			mcp.Description("Path to the file to summarize"),
-		),
-	)
-
-	detectPatternsTool := mcp.NewTool("detect_patterns",
-		mcp.WithDescription("Detect code patterns and potential issues"),
-		mcp.WithString("file_path",
-			mcp.Required(),
-			mcp.Description("Path to the file to analyze"),
-		),
-		mcp.WithString("category",
-			mcp.Description("Filter by category: security, quality, style, all"),
-		),
-	)
-
-	s.AddTool(analyzeCodeTool, handleAnalyzeCode)
-	s.AddTool(semanticSearchTool, handleSemanticSearch)
-	s.AddTool(getCodeSummaryTool, handleGetCodeSummary)
-	s.AddTool(detectPatternsTool, handleDetectPatterns)
-
-	// Git integration tools
-	getGitInfoTool := mcp.NewTool("get_git_info",
-		mcp.WithDescription("Get information about the git repository (branches, remotes)"),
-	)
-
-	getCommitsTool := mcp.NewTool("get_commits",
-		mcp.WithDescription("Get recent commits from the repository"),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of commits to return (default: 10)"),
-		),
-	)
-
-	getFileHistoryTool := mcp.NewTool("get_file_history",
-		mcp.WithDescription("Get the commit history for a specific file"),
-		mcp.WithString("file_path",
-			mcp.Required(),
-			mcp.Description("Path to the file to get history for"),
-		),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of commits to return (default: 10)"),
-		),
-	)
-
-	searchCommitsTool := mcp.NewTool("search_commits",
-		mcp.WithDescription("Search commits by message text"),
-		mcp.WithString("query",
-			mcp.Required(),
-			mcp.Description("Search query for commit messages"),
-		),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of commits to return (default: 10)"),
-		),
-	)
-
-	getContributorsTool := mcp.NewTool("get_contributors",
-		mcp.WithDescription("Get contributor statistics for the repository"),
-	)
-
-	getDiffTool := mcp.NewTool("get_diff",
-		mcp.WithDescription("Get the diff between two commits or references"),
-		mcp.WithString("from",
-			mcp.Description("From commit or reference"),
-		),
-		mcp.WithString("to",
-			mcp.Description("To commit or reference"),
-		),
-	)
-
-	getChangedFilesTool := mcp.NewTool("get_changed_files",
-		mcp.WithDescription("Get the list of files changed in a commit"),
-		mcp.WithString("commit_hash",
-			mcp.Required(),
-			mcp.Description("The commit hash to get changed files for"),
-		),
-	)
-
-	s.AddTool(getGitInfoTool, handleGetGitInfo)
-	s.AddTool(getCommitsTool, handleGetCommits)
-	s.AddTool(getFileHistoryTool, handleGetFileHistory)
-	s.AddTool(searchCommitsTool, handleSearchCommits)
-	s.AddTool(getContributorsTool, handleGetContributors)
-	s.AddTool(getDiffTool, handleGetDiff)
-	s.AddTool(getChangedFilesTool, handleGetChangedFiles)
-
-	// Cross-project history tools
-	listProjectsTool := mcp.NewTool("list_projects",
-		mcp.WithDescription("List recently indexed projects and their session activity"),
-		mcp.WithNumber("limit",
-			mcp.Description("Maximum number of projects to return (default: 10)"),
-		),
-	)
-	searchProjectsTool := mcp.NewTool("search_projects",
-		mcp.WithDescription("Search project history by name, path, language, or recent work"),
-		mcp.WithString("query",
-			mcp.Required(),
-			mcp.Description("Search query"),
-		),
-	)
-	registerProjectTool := mcp.NewTool("register_project",
-		mcp.WithDescription("Register a project in the persistent cross-project history"),
-		mcp.WithString("path",
-			mcp.Description("Project path (defaults to configured project)"),
-		),
-		mcp.WithString("language",
-			mcp.Description("Primary language (detected when omitted)"),
-		),
-		mcp.WithString("last_work",
-			mcp.Description("Short description of recent work"),
-		),
-	)
-	getProjectActivityTool := mcp.NewTool("get_project_activity",
-		mcp.WithDescription("Get session activity and recent work for a registered project"),
-		mcp.WithString("path",
-			mcp.Description("Project path (defaults to configured project)"),
-		),
-	)
-	s.AddTool(listProjectsTool, handleListProjects)
-	s.AddTool(searchProjectsTool, handleSearchProjects)
-	s.AddTool(registerProjectTool, handleRegisterProject)
-	s.AddTool(getProjectActivityTool, handleGetProjectActivity)
-
+	for _, spec := range toolSpecs() {
+		s.AddTool(spec.tool, safe(spec.tool.Name, spec.handler))
+	}
 	return nil
+}
+
+// ToolNames lists the registered tool names in registration order.
+func ToolNames() []string {
+	specs := toolSpecs()
+	names := make([]string, len(specs))
+	for index, spec := range specs {
+		names[index] = spec.tool.Name
+	}
+	return names
+}
+
+func toolSpecs() []toolSpec {
+	str := func(name, description string, required bool) mcp.ToolOption {
+		if required {
+			return mcp.WithString(name, mcp.Required(), mcp.Description(description))
+		}
+		return mcp.WithString(name, mcp.Description(description))
+	}
+	num := func(name, description string) mcp.ToolOption {
+		return mcp.WithNumber(name, mcp.Description(description))
+	}
+	boolean := func(name, description string) mcp.ToolOption {
+		return mcp.WithBoolean(name, mcp.Description(description))
+	}
+	tool := func(name, description string, options ...mcp.ToolOption) mcp.Tool {
+		return mcp.NewTool(name, append([]mcp.ToolOption{mcp.WithDescription(description)}, options...)...)
+	}
+
+	return []toolSpec{
+		// Project intelligence
+		{tool("search_codebase",
+			"Ranked search over file paths, symbol definitions, and file contents. Use for identifiers (handleSearch, index_project), phrases, or globs (*.test.ts, internal/**/*.go). Returns files with the best matching lines.",
+			str("query", "Identifier, words, or glob pattern", true),
+			str("scope", "Directory or file to search within (relative to the project)", false),
+			num("limit", "Maximum files to return (default 10, max 100)"),
+		), handleSearch},
+		{tool("get_task_context",
+			"Best first call for a new task. Finds the code most relevant to a task description and returns it packed into a token budget: full files while they fit, focused excerpts for large files, outlines after that.",
+			str("task", "What you are trying to do, e.g. 'add retry to the HTTP client'", false),
+			str("file_path", "Optional file the task centers on; it and its imports/importers are prioritized", false),
+			num("max_tokens", "Token budget for the returned code (default 8000, max 100000)"),
+			num("max_files", "Maximum files to include (default 12)"),
+		), handleGetTaskContext},
+		{tool("get_related_files",
+			"Files connected to a file through local imports: what it depends on and what uses it.",
+			str("file_path", "File to start from", true),
+			num("depth", "How many import hops to follow (default 2, max 8)"),
+			str("direction", "both (default), dependencies, or dependents", false),
+		), handleGetRelated},
+		{tool("get_project_graph",
+			"Overview of indexed files grouped by directory, with language, symbol counts, and local import counts.",
+			num("limit", "Maximum files to list (default 100)"),
+			str("scope", "Directory to restrict the overview to", false),
+		), handleGetProjectGraph},
+		{tool("index_project",
+			"Force a rescan of the project or one directory and report what changed. Normally unnecessary: queries refresh the index automatically.",
+			str("path", "Directory inside the project to rescan (default: whole project)", false),
+		), handleIndexProject},
+		{tool("get_file_context",
+			"Structure of one file: imports, exports, local dependencies, files that use it, symbols with line numbers, and recent commits.",
+			str("file_path", "File to describe", true),
+			str("context_type", "all (default), imports, exports, or dependencies", false),
+		), handleGetFileContext},
+
+		// Sessions
+		{tool("create_session", "Start a persistent conversation session for this project. Sessions survive server restarts.",
+			str("project_id", "Project identifier (defaults to the project path)", false),
+		), handleCreateSession},
+		{tool("get_session", "Show a session's metadata and its latest message.",
+			str("session_id", "Session ID", true),
+		), handleGetSession},
+		{tool("list_sessions", "List sessions, most recently updated first, with a preview of each last message.",
+			num("limit", "Maximum sessions to list (default 20)"),
+		), handleListSessions},
+		{tool("add_message", "Append a message (up to 256 KiB) to a session. It is written to disk before the call returns.",
+			str("session_id", "Session ID", true),
+			str("role", "user or assistant", true),
+			str("content", "Message text", true),
+		), handleAddMessage},
+		{tool("get_conversation_history", "Read the messages stored in a session.",
+			str("session_id", "Session ID", true),
+			num("limit", "Only return the most recent N messages"),
+		), handleGetConversationHistory},
+
+		// Tokens
+		{tool("estimate_tokens", "Estimate the token count of text (about 4 characters per token).",
+			str("text", "Text to measure", true),
+		), handleEstimateTokens},
+		{tool("optimize_context", "Shrink text: drop decorative comments and extra blank lines, then cut it to a token budget.",
+			str("text", "Text to optimize", true),
+			num("max_tokens", "Token budget (default 32000)"),
+			str("level", "low, medium (default), or high (high also removes ordinary comments)", false),
+		), handleOptimizeContext},
+		{tool("get_token_stats", "Size of the indexed code in tokens, by language, with the largest files and index status."), handleGetTokenStats},
+
+		// Monorepo
+		{tool("detect_monorepo", "Detect sub-projects (go.mod, package.json, Cargo.toml, pyproject.toml, ...) and the monorepo tool in use.",
+			str("path", "Directory to inspect (default: project root)", false),
+		), handleDetectMonorepo},
+		{tool("get_project_info", "Describe one sub-project: type, language, and workspaces.",
+			str("path", "Sub-project directory", true),
+		), handleGetProjectInfo},
+
+		// Analysis
+		{tool("analyze_code", "Static analysis of one file: purpose and complexity summary, likely issues (hardcoded secrets, swallowed errors, unclosed resources, long functions), and refactoring hints.",
+			str("file_path", "File to analyze", true),
+			boolean("include_patterns", "Include issue detection (default true)"),
+			boolean("include_summary", "Include the summary (default true)"),
+		), handleAnalyzeCode},
+		{tool("semantic_search", "Concept search: expands a topic such as 'authentication', 'database', or 'error handling' into related terms and ranks matching files.",
+			str("query", "Concept or natural-language description", true),
+			str("file_path", "Directory or file to search within", false),
+			num("limit", "Maximum files to return (default 10)"),
+		), handleSemanticSearch},
+		{tool("get_code_summary", "Short summary of one file: language, size, purpose, detected concepts, and top-level symbols.",
+			str("file_path", "File to summarize", true),
+		), handleGetCodeSummary},
+		{tool("detect_patterns", "Pattern-based issue detection for one file, optionally filtered by category.",
+			str("file_path", "File to analyze", true),
+			str("category", "all (default), security, quality, style, or maintainability", false),
+		), handleDetectPatterns},
+
+		// Git
+		{tool("get_git_info", "Repository root, active branch, remotes, branches, and uncommitted changes."), handleGetGitInfo},
+		{tool("get_commits", "Recent commits on the current branch.",
+			num("limit", "Maximum commits (default 10, max 200)"),
+		), handleGetCommits},
+		{tool("get_file_history", "Commits that touched a file, following renames.",
+			str("file_path", "File path", true),
+			num("limit", "Maximum commits (default 10)"),
+		), handleGetFileHistory},
+		{tool("search_commits", "Find commits whose message contains text (case-insensitive, all branches).",
+			str("query", "Text to look for in commit messages", true),
+			num("limit", "Maximum commits (default 10)"),
+		), handleSearchCommits},
+		{tool("get_contributors", "Commit counts per author."), handleGetContributors},
+		{tool("get_diff", "Unified diff. No arguments: the last commit. to=WORKTREE: uncommitted changes against from (default HEAD). Output is capped at 60,000 characters.",
+			str("from", "Base commit or ref (default: parent of 'to')", false),
+			str("to", "Target commit or ref (default HEAD), or WORKTREE for uncommitted changes", false),
+			str("file_path", "Limit the diff to one file or directory", false),
+		), handleGetDiff},
+		{tool("get_changed_files", "Files added, modified, deleted, or renamed by a commit (merges are compared with their first parent).",
+			str("commit_hash", "Commit hash or ref such as HEAD~1", true),
+		), handleGetChangedFiles},
+
+		// Cross-project history
+		{tool("list_projects", "Projects this server has indexed or held sessions for, across all projects on this machine.",
+			num("limit", "Maximum projects (default 10)"),
+		), handleListProjects},
+		{tool("search_projects", "Search project history by name, path, language, or recent-work note.",
+			str("query", "Search text", true),
+		), handleSearchProjects},
+		{tool("register_project", "Record the current project in the shared history with an optional note about recent work.",
+			str("path", "Project directory (default: project root)", false),
+			str("language", "Primary language (detected when omitted)", false),
+			str("last_work", "Short note about what was done, shown in list_projects", false),
+		), handleRegisterProject},
+		{tool("get_project_activity", "Sessions, indexing, and recent-work notes for a project.",
+			str("path", "Project directory (default: project root)", false),
+		), handleGetProjectActivity},
+	}
 }

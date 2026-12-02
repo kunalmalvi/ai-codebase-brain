@@ -1,37 +1,31 @@
 #!/bin/bash
+# Cross-platform release builds for AI Codebase Brain.
+# Usage: VERSION=1.2.0 ./build.sh
 
-# Build script for AI Coder Context Server
-# Cross-platform builds for Windows, macOS, and Linux
+set -euo pipefail
 
-set -e
-
-VERSION=${VERSION:-"1.0.0"}
+VERSION=${VERSION:-$(git describe --tags --always --dirty 2>/dev/null || echo dev)}
 OUTPUT_DIR="dist"
+BINARY="ai-codebase-brain"
 
-echo "Building AI Coder Context Server v${VERSION}"
-
-# Create output directory
+echo "Building $BINARY $VERSION"
 mkdir -p "$OUTPUT_DIR"
 
-# Build function
 build() {
-    GOOS=$1 GOARCH=$2 EXT=$3
-    OUTPUT="$OUTPUT_DIR/ai-coder-context-server-${VERSION}-${GOOS}-${GOARCH}"
-    if [ "$EXT" != "" ]; then
-        OUTPUT="$OUTPUT.$EXT"
-    fi
-    
-    echo "Building for ${GOOS}/${GOARCH}..."
-    GOOS=$GOOS GOARCH=$GOARCH go build -ldflags="-s -w" -o "$OUTPUT" ./cmd/server
+    local goos=$1 goarch=$2 ext=$3
+    local output="$OUTPUT_DIR/$BINARY-$VERSION-$goos-$goarch$ext"
+    echo "  $goos/$goarch -> $output"
+    CGO_ENABLED=0 GOOS=$goos GOARCH=$goarch \
+        go build -ldflags="-s -w -X main.version=$VERSION" -o "$output" ./cmd/ai-codebase-brain
 }
 
-# Build for all platforms
-build "windows" "amd64" "exe"
-build "darwin" "amd64" ""
-build "darwin" "arm64" ""
-build "linux" "amd64" ""
-build "linux" "arm64" ""
+build windows amd64 .exe
+build windows arm64 .exe
+build darwin amd64 ""
+build darwin arm64 ""
+build linux amd64 ""
+build linux arm64 ""
 
-echo ""
-echo "Build complete! Output in $OUTPUT_DIR:"
+echo
+echo "Done. Output in $OUTPUT_DIR:"
 ls -la "$OUTPUT_DIR"

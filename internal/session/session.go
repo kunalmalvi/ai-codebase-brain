@@ -12,7 +12,8 @@ import (
 	"sync"
 	"time"
 
-	"github.com/codebase-brain/internal/logger"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/datadir"
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
 )
 
 type Message struct {
@@ -36,9 +37,13 @@ type SessionManager struct {
 	storage  string
 }
 
+// MaxMessageBytes caps one stored message so a runaway client cannot fill the
+// disk or the next response.
+const MaxMessageBytes = 256 << 10
+
 func NewSessionManager(projectPath string) (*SessionManager, error) {
-	storageDir := filepath.Join(projectPath, ".ai-coder-context", "sessions")
-	if err := os.MkdirAll(storageDir, 0o700); err != nil {
+	storageDir, err := datadir.Ensure(projectPath, "sessions")
+	if err != nil {
 		return nil, fmt.Errorf("failed to create sessions dir: %w", err)
 	}
 
@@ -101,6 +106,12 @@ func (m *SessionManager) GetSession(id string) (*Session, bool) {
 }
 
 func (m *SessionManager) AddMessage(sessionID, role, content string) error {
+	if role != "user" && role != "assistant" {
+		return fmt.Errorf("role must be 'user' or 'assistant'")
+	}
+	if len(content) > MaxMessageBytes {
+		return fmt.Errorf("message is %d bytes; the limit is %d", len(content), MaxMessageBytes)
+	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
 
@@ -206,7 +217,15 @@ func (m *SessionManager) saveSession(session *Session) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempName, filePath)
+	// Windows refuses to replace a file another process has open (for
+	// example a second server loading sessions), so retry briefly.
+	for attempt := 0; ; attempt++ {
+		err = os.Rename(tempName, filePath)
+		if err == nil || attempt >= 40 {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func (m *SessionManager) loadSessions() {

@@ -1,10 +1,11 @@
-# Binaries
+# Binaries (anchored so the cmd/ai-codebase-brain directory is not ignored)
 *.exe
 *.dll
 *.so
 *.dylib
-codebase-brain
-ai-coder-context-server
+/ai-codebase-brain
+/codebase-brain
+/ai-coder-context-server
 
 # Test binary
 *.test
@@ -32,7 +33,7 @@ Thumbs.db
 /bin/
 /dist/
 
-# BadgerDB data
+# Local index and sessions created when the server indexes this repository
 .ai-coder-context/
 
 # Config with secrets
