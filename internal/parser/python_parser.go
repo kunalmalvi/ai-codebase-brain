@@ -23,6 +23,10 @@ func (p *PythonParser) ParseFile(path string) (*ParseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", path, err)
 	}
+	return p.ParseSource(path, content)
+}
+
+func (p *PythonParser) ParseSource(path string, content []byte) (*ParseResult, error) {
 	result := &ParseResult{
 		File:     path,
 		Language: "python",

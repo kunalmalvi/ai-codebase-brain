@@ -32,6 +32,10 @@ func (p *JSParser) ParseFile(path string) (*ParseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", path, err)
 	}
+	return p.ParseSource(path, content)
+}
+
+func (p *JSParser) ParseSource(path string, content []byte) (*ParseResult, error) {
 	result := &ParseResult{
 		File:     path,
 		Language: detectJSType(path),

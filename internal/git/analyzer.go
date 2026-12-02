@@ -111,7 +111,7 @@ func (g *GitAnalyzer) GetFileHistory(filePath string, limit int) ([]Commit, erro
 		return nil, err
 	}
 	limit = normalizeLimit(limit)
-	output, err := runGitCommand(g.repoPath, "log", "--format="+commitFormat, "-n", strconv.Itoa(limit), "--", filePath)
+	output, err := runGitCommand(g.repoPath, "log", "--follow", "--format="+commitFormat, "-n", strconv.Itoa(limit), "--", filePath)
 	if err != nil {
 		return nil, err
 	}
@@ -123,33 +123,61 @@ func (g *GitAnalyzer) GetChangedFiles(commitHash string) ([]FileChange, error) {
 	if err != nil {
 		return nil, err
 	}
-	output, err := runGitCommand(g.repoPath, "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", resolved, "--")
+	parents, err := runGitCommand(g.repoPath, "rev-list", "--parents", "-n", "1", resolved)
+	if err != nil {
+		return nil, err
+	}
+	var output string
+	if len(strings.Fields(parents)) > 2 {
+		// Merge commit: report what it brought in relative to its first parent.
+		output, err = runGitCommand(g.repoPath, "diff", "--name-status", "-z", "--no-renames", resolved+"^1", resolved, "--")
+	} else {
+		output, err = runGitCommand(g.repoPath, "diff-tree", "--root", "--no-commit-id", "--name-status", "-r", "-z", resolved, "--")
+	}
 	if err != nil {
 		return nil, err
 	}
 	return parseNameStatus(output), nil
 }
 
-func (g *GitAnalyzer) GetDiff(from, to string) (string, error) {
+// WorkingTree is the special "to" value that diffs against uncommitted files.
+const WorkingTree = "WORKTREE"
+
+// GetDiff returns a unified diff. With no refs it shows the last commit. A
+// "to" of WORKTREE (or "working") diffs "from" (default HEAD) against the
+// working tree, including staged and unstaged changes. Paths limit the diff
+// to files or directories relative to the project.
+func (g *GitAnalyzer) GetDiff(from, to string, paths ...string) (string, error) {
 	from = strings.TrimSpace(from)
 	to = strings.TrimSpace(to)
+	pathArgs := make([]string, 0, len(paths)+1)
+	pathArgs = append(pathArgs, "--")
+	for _, p := range paths {
+		safe, err := safeRepoPath(p)
+		if err != nil {
+			return "", err
+		}
+		pathArgs = append(pathArgs, safe)
+	}
+	diffArgs := []string{"diff", "--no-ext-diff", "--no-textconv", "--no-color"}
+
+	if strings.EqualFold(to, WorkingTree) || strings.EqualFold(to, "working") {
+		if from == "" {
+			from = "HEAD"
+		}
+		resolvedFrom, err := g.resolveCommit(from)
+		if err != nil {
+			return "", err
+		}
+		return runGitCommand(g.repoPath, append(append(diffArgs, resolvedFrom), pathArgs...)...)
+	}
 
 	if from == "" && to == "" {
 		to = "HEAD"
-		if parent, err := g.resolveCommit("HEAD^"); err == nil {
-			from = parent
-		} else {
-			resolved, resolveErr := g.resolveCommit("HEAD")
-			if resolveErr != nil {
-				return "", resolveErr
-			}
-			return runGitCommand(g.repoPath, "show", "--format=", "--patch", "--no-ext-diff", resolved, "--")
-		}
 	}
 	if to == "" {
 		to = "HEAD"
 	}
-
 	resolvedTo, err := g.resolveCommit(to)
 	if err != nil {
 		return "", err
@@ -157,7 +185,9 @@ func (g *GitAnalyzer) GetDiff(from, to string) (string, error) {
 	if from == "" {
 		parent, parentErr := g.resolveCommit(resolvedTo + "^")
 		if parentErr != nil {
-			return runGitCommand(g.repoPath, "show", "--format=", "--patch", "--no-ext-diff", resolvedTo, "--")
+			// Root commit: show it against the empty tree.
+			args := append([]string{"show", "--format=", "--patch", "--no-ext-diff", "--no-color", resolvedTo}, pathArgs...)
+			return runGitCommand(g.repoPath, args...)
 		}
 		from = parent
 	}
@@ -165,7 +195,7 @@ func (g *GitAnalyzer) GetDiff(from, to string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	return runGitCommand(g.repoPath, "diff", "--no-ext-diff", "--no-textconv", resolvedFrom, resolvedTo, "--")
+	return runGitCommand(g.repoPath, append(append(diffArgs, resolvedFrom, resolvedTo), pathArgs...)...)
 }
 
 func (g *GitAnalyzer) GetCurrentChanges() (string, error) {

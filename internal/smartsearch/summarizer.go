@@ -30,29 +30,29 @@ func NewSummarizer() *Summarizer {
 func (s *Summarizer) SummarizeFile(filePath, content string, imports, exports []string) *FileSummary {
 	lines := strings.Split(content, "\n")
 	lineCount := len(lines)
-	
+
 	summary := &FileSummary{
 		FilePath:     filePath,
 		LineCount:    lineCount,
 		Dependencies: imports,
 		Exports:      exports,
 	}
-	
+
 	// Detect language from file path
 	summary.Language = detectLanguageFromPath(filePath)
-	
+
 	// Detect concepts
 	summary.Concepts = s.semantic.DetectConcepts(filePath, content)
-	
+
 	// Determine purpose based on concepts and content
 	summary.Purpose = s.determinePurpose(summary.Concepts, content)
-	
+
 	// Extract main features
 	summary.MainFeatures = s.extractFeatures(content, summary.Concepts)
-	
+
 	// Determine complexity
 	summary.Complexity = s.assessComplexity(lineCount, len(imports), len(exports), len(summary.Concepts))
-	
+
 	return summary
 }
 
@@ -68,7 +68,7 @@ func (s *Summarizer) determinePurpose(concepts []string, content string) string 
 		}
 		return "General purpose file"
 	}
-	
+
 	// Primary concept determines purpose
 	primary := concepts[0]
 	switch primary {
@@ -89,37 +89,37 @@ func (s *Summarizer) determinePurpose(concepts []string, content string) string 
 	case "message_queue":
 		return "Message queue/event handling"
 	default:
-		return fmt.Sprintf("%s module", primary)
+		return fmt.Sprintf("%s module", strings.ReplaceAll(primary, "_", " "))
 	}
 }
 
 func (s *Summarizer) extractFeatures(content string, concepts []string) []string {
 	var features []string
 	lines := strings.Split(content, "\n")
-	
+
 	// Look for function/method definitions
 	funcCount := 0
 	classCount := 0
-	
+
 	for _, line := range lines {
 		trimmed := strings.TrimSpace(line)
-		if strings.HasPrefix(trimmed, "func ") || strings.HasPrefix(trimmed, "def ") || 
-		   strings.HasPrefix(trimmed, "function ") || strings.HasPrefix(trimmed, "fn ") {
+		if strings.HasPrefix(trimmed, "func ") || strings.HasPrefix(trimmed, "def ") ||
+			strings.HasPrefix(trimmed, "function ") || strings.HasPrefix(trimmed, "fn ") {
 			funcCount++
 		}
 		if strings.HasPrefix(trimmed, "class ") || strings.HasPrefix(trimmed, "struct ") ||
-		   strings.HasPrefix(trimmed, "type ") {
+			strings.HasPrefix(trimmed, "type ") {
 			classCount++
 		}
 	}
-	
+
 	if funcCount > 0 {
 		features = append(features, fmt.Sprintf("%d function(s)", funcCount))
 	}
 	if classCount > 0 {
 		features = append(features, fmt.Sprintf("%d type(s) defined", classCount))
 	}
-	
+
 	// Add concept-based features
 	for _, concept := range concepts {
 		switch concept {
@@ -128,7 +128,7 @@ func (s *Summarizer) extractFeatures(content string, concepts []string) []string
 		case "database":
 			features = append(features, "Data persistence operations")
 		case "authentication":
-			features = append(features, "Auth/nauthorization logic")
+			features = append(features, "Authentication/authorization logic")
 		case "validation":
 			features = append(features, "Input validation")
 		case "async":
@@ -137,17 +137,17 @@ func (s *Summarizer) extractFeatures(content string, concepts []string) []string
 			features = append(features, "Logging capabilities")
 		}
 	}
-	
+
 	if len(features) == 0 {
 		features = append(features, "General utility")
 	}
-	
+
 	return features
 }
 
 func (s *Summarizer) assessComplexity(lineCount, importCount, exportCount, conceptCount int) string {
 	score := 0
-	
+
 	// Lines of code
 	if lineCount > 500 {
 		score += 3
@@ -156,7 +156,7 @@ func (s *Summarizer) assessComplexity(lineCount, importCount, exportCount, conce
 	} else if lineCount > 100 {
 		score += 1
 	}
-	
+
 	// Dependencies
 	if importCount > 20 {
 		score += 3
@@ -165,7 +165,7 @@ func (s *Summarizer) assessComplexity(lineCount, importCount, exportCount, conce
 	} else if importCount > 5 {
 		score += 1
 	}
-	
+
 	// Exports/Public API
 	if exportCount > 20 {
 		score += 3
@@ -174,7 +174,7 @@ func (s *Summarizer) assessComplexity(lineCount, importCount, exportCount, conce
 	} else if exportCount > 5 {
 		score += 1
 	}
-	
+
 	// Concepts (indicates multiple responsibilities)
 	if conceptCount > 4 {
 		score += 3
@@ -183,7 +183,7 @@ func (s *Summarizer) assessComplexity(lineCount, importCount, exportCount, conce
 	} else if conceptCount > 0 {
 		score += 1
 	}
-	
+
 	// Determine complexity
 	if score >= 8 {
 		return "complex"
@@ -201,25 +201,25 @@ func detectLanguageFromPath(path string) string {
 			break
 		}
 	}
-	
+
 	langMap := map[string]string{
-		".go":     "Go",
-		".js":     "JavaScript",
-		".ts":     "TypeScript",
-		".jsx":    "React (JSX)",
-		".tsx":    "React (TSX)",
-		".py":     "Python",
-		".rs":     "Rust",
-		".java":   "Java",
-		".rb":     "Ruby",
-		".php":    "PHP",
-		".cs":     "C#",
-		".cpp":    "C++",
-		".c":      "C",
-		".swift":  "Swift",
-		".kt":     "Kotlin",
+		".go":    "Go",
+		".js":    "JavaScript",
+		".ts":    "TypeScript",
+		".jsx":   "React (JSX)",
+		".tsx":   "React (TSX)",
+		".py":    "Python",
+		".rs":    "Rust",
+		".java":  "Java",
+		".rb":    "Ruby",
+		".php":   "PHP",
+		".cs":    "C#",
+		".cpp":   "C++",
+		".c":     "C",
+		".swift": "Swift",
+		".kt":    "Kotlin",
 	}
-	
+
 	if lang, ok := langMap[ext]; ok {
 		return lang
 	}
@@ -228,11 +228,11 @@ func detectLanguageFromPath(path string) string {
 
 func (s *Summarizer) GenerateQuickSummary(summary *FileSummary) string {
 	output := fmt.Sprintf("📄 %s\n", summary.FilePath)
-	output += fmt.Sprintf("   Language: %s | Lines: %d | Complexity: %s\n\n", 
+	output += fmt.Sprintf("   Language: %s | Lines: %d | Complexity: %s\n\n",
 		summary.Language, summary.LineCount, summary.Complexity)
-	
+
 	output += fmt.Sprintf("🎯 Purpose: %s\n\n", summary.Purpose)
-	
+
 	if len(summary.MainFeatures) > 0 {
 		output += "✨ Features:\n"
 		for _, f := range summary.MainFeatures {
@@ -240,12 +240,12 @@ func (s *Summarizer) GenerateQuickSummary(summary *FileSummary) string {
 		}
 		output += "\n"
 	}
-	
+
 	if len(summary.Concepts) > 0 {
 		output += "🔍 Detected Concepts: "
 		output += strings.Join(summary.Concepts, ", ")
 		output += "\n"
 	}
-	
+
 	return output
 }

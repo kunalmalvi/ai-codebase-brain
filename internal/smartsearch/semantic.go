@@ -97,32 +97,65 @@ func NewSemanticSearch() *SemanticSearch {
 	return &SemanticSearch{concepts: Concepts}
 }
 
+// DetectConcepts returns the concepts a file is about, strongest first. A
+// keyword in the file path counts more than one in the content, and a concept
+// needs at least two distinct content keywords (or a path match) so a single
+// passing mention does not label the file.
 func (s *SemanticSearch) DetectConcepts(filePath, content string) []string {
 	pathWords := tokenSet(filePath)
-	contentWords := tokenSet(content)
-	detected := make([]string, 0)
+	contentCounts := wordCounts(content)
+	type scored struct {
+		name  string
+		score int
+	}
+	found := make([]scored, 0)
 	for _, concept := range s.concepts {
-		matched := false
+		score := 0
+		distinct := 0
+		pathHit := false
 		for _, keyword := range concept.Keywords {
-			if keywordMatches(keyword, pathWords, filePath) || keywordMatches(keyword, contentWords, content) {
-				matched = true
+			if keywordMatches(keyword, pathWords, filePath) {
+				pathHit = true
+				score += 10
+			}
+			if count := contentCounts[normalizeToken(strings.ToLower(keyword))]; count > 0 {
+				distinct++
+				if count > 10 {
+					count = 10
+				}
+				score += count
+			}
+		}
+		for _, pattern := range concept.Patterns {
+			if ok, _ := regexp.MatchString(pattern, filePath); ok {
+				pathHit = true
+				score += 10
 				break
 			}
 		}
-		if !matched {
-			for _, pattern := range concept.Patterns {
-				if ok, _ := regexp.MatchString(pattern, filePath); ok {
-					matched = true
-					break
-				}
-			}
-		}
-		if matched {
-			detected = append(detected, concept.Name)
+		if pathHit || distinct >= 2 {
+			found = append(found, scored{name: concept.Name, score: score})
 		}
 	}
-	sort.Strings(detected)
+	sort.SliceStable(found, func(i, j int) bool {
+		if found[i].score != found[j].score {
+			return found[i].score > found[j].score
+		}
+		return found[i].name < found[j].name
+	})
+	detected := make([]string, len(found))
+	for index, item := range found {
+		detected[index] = item.name
+	}
 	return detected
+}
+
+func wordCounts(text string) map[string]int {
+	counts := make(map[string]int)
+	for _, word := range splitWords(text) {
+		counts[word]++
+	}
+	return counts
 }
 
 func (s *SemanticSearch) SearchByConcept(query string) []string {

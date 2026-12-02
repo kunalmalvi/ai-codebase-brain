@@ -3,16 +3,66 @@ package mcp
 import (
 	"context"
 	"fmt"
-	"os"
+	"path"
+	"runtime/debug"
 	"sort"
 	"strings"
+	"time"
 
+	"github.com/codebase-brain/internal/contextpack"
 	"github.com/codebase-brain/internal/errors"
+	"github.com/codebase-brain/internal/git"
+	"github.com/codebase-brain/internal/graph"
+	"github.com/codebase-brain/internal/indexer"
 	"github.com/codebase-brain/internal/logger"
 	"github.com/codebase-brain/internal/monorepo"
+	"github.com/codebase-brain/internal/session"
 	"github.com/codebase-brain/internal/smartsearch"
 	"github.com/mark3labs/mcp-go/mcp"
+	"github.com/mark3labs/mcp-go/server"
 )
+
+const (
+	// maxOutputRunes keeps any single response to roughly 25k tokens.
+	maxOutputRunes = 100000
+	// maxDiffRunes is tighter because diffs are rarely read in full.
+	maxDiffRunes = 60000
+)
+
+// safe converts a panic in a handler into a tool error instead of crashing
+// the server or returning a protocol-level failure.
+func safe(name string, handler server.ToolHandlerFunc) server.ToolHandlerFunc {
+	return func(ctx context.Context, req mcp.CallToolRequest) (result *mcp.CallToolResult, err error) {
+		defer func() {
+			if recovered := recover(); recovered != nil {
+				logger.Error("panic in %s: %v\n%s", name, recovered, debug.Stack())
+				result = mcp.NewToolResultError(fmt.Sprintf("internal error in %s: %v", name, recovered))
+				err = nil
+			}
+		}()
+		return handler(ctx, req)
+	}
+}
+
+func textResult(text string) *mcp.CallToolResult {
+	return mcp.NewToolResultText(capOutput(text, maxOutputRunes, ""))
+}
+
+func errorResult(format string, args ...interface{}) *mcp.CallToolResult {
+	return mcp.NewToolResultError(fmt.Sprintf(format, args...))
+}
+
+func capOutput(text string, limit int, hint string) string {
+	runes := []rune(text)
+	if len(runes) <= limit {
+		return text
+	}
+	notice := fmt.Sprintf("\n\n[output truncated: showing %d of %d characters", limit, len(runes))
+	if hint != "" {
+		notice += "; " + hint
+	}
+	return string(runes[:limit]) + notice + "]"
+}
 
 func validateRequired(args map[string]interface{}, fields ...string) error {
 	for _, field := range fields {
@@ -29,22 +79,38 @@ func validateRequired(args map[string]interface{}, fields ...string) error {
 }
 
 func getStringArg(args map[string]interface{}, key, defaultValue string) string {
-	if value, ok := args[key].(string); ok && value != "" {
-		return value
+	if value, ok := args[key].(string); ok && strings.TrimSpace(value) != "" {
+		return strings.TrimSpace(value)
 	}
 	return defaultValue
 }
 
 func getIntArg(args map[string]interface{}, key string, defaultValue int) int {
-	if value, ok := args[key].(float64); ok {
+	switch value := args[key].(type) {
+	case float64:
 		return int(value)
+	case int:
+		return value
+	case string:
+		var parsed int
+		if _, err := fmt.Sscanf(value, "%d", &parsed); err == nil {
+			return parsed
+		}
 	}
 	return defaultValue
 }
 
 func getBoolArg(args map[string]interface{}, key string, defaultValue bool) bool {
-	if value, ok := args[key].(bool); ok {
+	switch value := args[key].(type) {
+	case bool:
 		return value
+	case string:
+		switch strings.ToLower(value) {
+		case "true", "1", "yes":
+			return true
+		case "false", "0", "no":
+			return false
+		}
 	}
 	return defaultValue
 }
@@ -62,347 +128,557 @@ func boundedInt(value, defaultValue, min, max int) int {
 	return value
 }
 
+func emptyIndexMessage(index *indexer.Indexer) string {
+	return fmt.Sprintf("The index for %s has no supported source files (Go, JavaScript, TypeScript, Python, Rust).", index.Root())
+}
+
+// ---- Project intelligence ----
+
 func handleSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "query"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	if index.NodeCount() == 0 {
+		return textResult(emptyIndexMessage(index)), nil
 	}
 	query := getStringArg(args, "query", "")
+	scope := getStringArg(args, "scope", "")
+	if scope != "" {
+		if _, _, err := resolveProjectPath(scope, true); err != nil {
+			return errorResult("Invalid scope: %v", err), nil
+		}
+	}
 	limit := boundedInt(getIntArg(args, "limit", 10), 10, 1, 100)
-	if err := requireIndexer(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-
-	scope := ""
-	scopeArg := getStringArg(args, "scope", "")
-	if scopeArg != "" && scopeArg != "." {
-		absolute, _, err := resolveProjectPath(scopeArg, true)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Invalid scope: %v", err)), nil
-		}
-		scope = absolute
-	}
-
-	index := getIndexer()
-	if index.NodeCount() == 0 {
-		return mcp.NewToolResultText("No indexed files. Run index_project first."), nil
-	}
-	results := index.SearchScoped(query, scope, limit)
+	results := index.Search(indexer.SearchOptions{Query: query, Scope: scope, Limit: limit})
 	if len(results) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No results found for: %s", query)), nil
+		return textResult(fmt.Sprintf("No results for %q. Try fewer or different words, or semantic_search for concepts.", query)), nil
 	}
-	output := fmt.Sprintf("Found %d results for %q:\n\n", len(results), query)
+	return textResult(formatSearchResults(fmt.Sprintf("Found %d results for %q", len(results), query), results)), nil
+}
+
+func formatSearchResults(title string, results []indexer.SearchResult) string {
+	var out strings.Builder
+	out.WriteString(title + ":\n")
 	for index, result := range results {
-		location := result.FilePath
-		if result.Line > 0 {
-			location = fmt.Sprintf("%s:%d", location, result.Line)
+		fmt.Fprintf(&out, "\n%d. %s", index+1, result.FilePath)
+		if result.Symbol != "" {
+			fmt.Fprintf(&out, " (%s, line %d)", result.Match, result.Line)
 		}
-		match := strings.TrimSpace(result.Match)
-		if match == "" {
-			match = "match"
+		out.WriteString("\n")
+		if len(result.Lines) == 0 {
+			fmt.Fprintf(&out, "   %s\n", result.Match)
 		}
-		output += fmt.Sprintf("%d. %s\n   %s\n", index+1, location, match)
+		for _, line := range result.Lines {
+			fmt.Fprintf(&out, "   %d: %s\n", line.Line, line.Text)
+		}
 	}
-	return mcp.NewToolResultText(output), nil
+	return out.String()
 }
 
 func handleGetRelated(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "file_path"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
 	}
 	filePath := getStringArg(args, "file_path", "")
 	depth := boundedInt(getIntArg(args, "depth", 2), 2, 1, 8)
-	if err := requireIndexer(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	direction := getStringArg(args, "direction", "both")
+	switch direction {
+	case "both", "dependencies", "dependents":
+	default:
+		return errorResult("direction must be one of: both, dependencies, dependents"), nil
 	}
-	absolute, _, err := resolveProjectPath(filePath, false)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid file path: %v", err)), nil
+	if _, _, err := resolveProjectPath(filePath, false); err != nil {
+		return errorResult("Invalid file path: %v", err), nil
 	}
-
-	related := getIndexer().GetRelated(absolute, depth)
+	if _, ok := index.GetFileInfo(filePath); !ok {
+		return errorResult("File not found in index: %s", filePath), nil
+	}
+	related := index.GetRelated(filePath, depth, direction)
 	if len(related) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No related files found for: %s", filePath)), nil
+		return textResult(fmt.Sprintf("No local files import or are imported by %s (searched depth %d).", filePath, depth)), nil
 	}
-	output := fmt.Sprintf("Related files to %s (depth %d):\n\n", filePath, depth)
-	for index, result := range related {
-		output += fmt.Sprintf("%d. %s (type: %s, distance: %d)\n", index+1, result.FilePath, result.Type, result.Distance)
+	var out strings.Builder
+	fmt.Fprintf(&out, "Files related to %s (depth %d):\n", filePath, depth)
+	for _, kind := range []string{"dependency", "dependent"} {
+		title := "\nDepends on:\n"
+		if kind == "dependent" {
+			title = "\nUsed by:\n"
+		}
+		wrote := false
+		for _, item := range related {
+			if item.Type != kind {
+				continue
+			}
+			if !wrote {
+				out.WriteString(title)
+				wrote = true
+			}
+			fmt.Fprintf(&out, "  - %s (distance %d)\n", item.FilePath, item.Distance)
+		}
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
 }
 
 func handleGetProjectGraph(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	limit := boundedInt(getIntArg(req.Params.Arguments, "limit", 100), 100, 1, 1000)
-	if err := requireIndexer(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	args := req.Params.Arguments
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
 	}
-	nodes := getIndexer().GetGraphOverview(limit)
-	if len(nodes) == 0 {
-		return mcp.NewToolResultText("Project graph is empty. Run index_project first."), nil
+	if index.NodeCount() == 0 {
+		return textResult(emptyIndexMessage(index)), nil
 	}
-	output := fmt.Sprintf("Project graph (%d nodes):\n\n", len(nodes))
-	for _, node := range nodes {
-		language, _ := node.Metadata["language"].(string)
-		if language == "" {
-			language = "unknown"
+	limit := boundedInt(getIntArg(args, "limit", 100), 100, 1, 2000)
+	scope := getStringArg(args, "scope", "")
+	scopeRel := ""
+	if scope != "" {
+		_, rel, err := resolveProjectPath(scope, true)
+		if err != nil {
+			return errorResult("Invalid scope: %v", err), nil
 		}
-		output += fmt.Sprintf("- %s (%s, %s)\n", node.Name, node.Type, language)
+		if rel != "." {
+			scopeRel = rel
+		}
 	}
-	return mcp.NewToolResultText(output), nil
+
+	files := index.Files(0)
+	dependents := make(map[string]int)
+	for _, file := range files {
+		for _, dep := range file.Resolved {
+			dependents[dep]++
+		}
+	}
+	shown := 0
+	total := 0
+	byDir := make(map[string]int)
+	var out strings.Builder
+	for _, file := range files {
+		if scopeRel != "" && file.Path != scopeRel && !strings.HasPrefix(file.Path, scopeRel+"/") {
+			continue
+		}
+		total++
+		byDir[path.Dir(file.Path)]++
+		if shown >= limit {
+			continue
+		}
+		shown++
+		fmt.Fprintf(&out, "- %s [%s] %d symbols, imports %d local, used by %d\n",
+			file.Path, indexer.LanguageName(file.Language), len(file.Symbols), len(file.Resolved), dependents[file.Path])
+	}
+	header := fmt.Sprintf("Project graph for %s: %d files", index.Root(), total)
+	if shown < total {
+		header += fmt.Sprintf(" (showing %d; raise limit or set scope)", shown)
+	}
+	dirs := make([]string, 0, len(byDir))
+	for dir := range byDir {
+		dirs = append(dirs, dir)
+	}
+	sort.Strings(dirs)
+	var summary strings.Builder
+	summary.WriteString("\nDirectories:\n")
+	for _, dir := range dirs {
+		fmt.Fprintf(&summary, "  %s/ (%d files)\n", dir, byDir[dir])
+	}
+	return textResult(header + "\n" + summary.String() + "\nFiles:\n" + out.String()), nil
 }
 
 func handleIndexProject(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if err := requireIndexer(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	index := getIndexer()
+	if index == nil {
+		return errorResult("indexer not initialized"), nil
 	}
-	path := getStringArg(req.Params.Arguments, "path", CurrentConfig().ProjectPath)
-	absolute, _, err := resolveProjectPath(path, true)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid project path: %v", err)), nil
-	}
-	info, err := os.Stat(absolute)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid project path: %v", err)), nil
-	}
-	if !info.IsDir() {
-		return mcp.NewToolResultError("Project path must be a directory"), nil
-	}
-
-	count, err := getIndexer().Index(absolute)
-	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Indexing failed: %v", err)), nil
-	}
-	if projects := getProjectIndex(); projects != nil {
-		if err := projects.RegisterProject(absolute, detectLanguage(absolute), "Indexed project"); err != nil {
-			loggerWarn("failed to update project history: %v", err)
+	target := getStringArg(req.Params.Arguments, "path", "")
+	if target != "" {
+		if _, _, err := resolveProjectPath(target, true); err != nil {
+			return errorResult("Invalid path: %v", err), nil
 		}
 	}
-	return mcp.NewToolResultText(fmt.Sprintf("Successfully indexed %d files in %s", count, absolute)), nil
+	result, err := index.Index(target)
+	if err != nil {
+		return errorResult("Indexing failed: %v", err), nil
+	}
+	recordIndex(index)
+	status := index.Status()
+	scope := index.Root()
+	if target != "" {
+		scope = target
+	}
+	var out strings.Builder
+	fmt.Fprintf(&out, "Indexed %s in %s\n\n", scope, result.Duration.Round(time.Millisecond))
+	fmt.Fprintf(&out, "Files in index: %d\n", status.Files)
+	fmt.Fprintf(&out, "Added: %d | Updated: %d | Removed: %d | Unchanged: %d\n", result.Added, result.Updated, result.Removed, result.Unchanged)
+	if result.Skipped > 0 {
+		fmt.Fprintf(&out, "Skipped: %d (binary, minified, or larger than %d KiB)\n", result.Skipped, indexer.MaxFileSize>>10)
+	}
+	if result.Failed > 0 {
+		fmt.Fprintf(&out, "Unreadable: %d (run with VERBOSE=true for details)\n", result.Failed)
+	}
+	if result.Truncated {
+		fmt.Fprintf(&out, "Warning: the project has more than %d source files; only the first %d are indexed.\n", indexer.MaxFiles, indexer.MaxFiles)
+	}
+	if !status.Persistent {
+		fmt.Fprintf(&out, "Note: the on-disk index is unavailable (%s), so this index lasts for this session only.\n", status.PersistReason)
+	}
+	return textResult(out.String()), nil
 }
 
 func handleGetFileContext(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "file_path"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
-	filePath := getStringArg(args, "file_path", "")
 	contextType := getStringArg(args, "context_type", "all")
 	switch contextType {
 	case "all", "imports", "exports", "dependencies":
 	default:
-		return mcp.NewToolResultError("context_type must be one of: all, imports, exports, dependencies"), nil
+		return errorResult("context_type must be one of: all, imports, exports, dependencies"), nil
 	}
-	if err := requireIndexer(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	absolute, _, err := resolveProjectPath(filePath, false)
+	index, err := freshIndexer()
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid file path: %v", err)), nil
+		return errorResult("%v", err), nil
 	}
-	return mcp.NewToolResultText(getIndexer().GetFileContext(absolute, contextType)), nil
+	filePath := getStringArg(args, "file_path", "")
+	if _, _, err := resolveProjectPath(filePath, false); err != nil {
+		return errorResult("Invalid file path: %v", err), nil
+	}
+	if _, ok := index.GetFileInfo(filePath); !ok {
+		return errorResult("File not found in index: %s", filePath), nil
+	}
+	output := index.GetFileContext(filePath, contextType)
+	if analyzer := getGitAnalyzer(); analyzer != nil && contextType == "all" {
+		if rel, err := index.ResolvePath(filePath); err == nil {
+			if commits, err := analyzer.GetFileHistory(rel, 3); err == nil && len(commits) > 0 {
+				output += "\nRecent commits:\n"
+				for _, commit := range commits {
+					output += fmt.Sprintf("  - %s %s (%s, %s)\n", shortHash(commit.Hash), commit.Message, commit.Author, commit.Date.Format("2006-01-02"))
+				}
+			}
+		}
+	}
+	return textResult(output), nil
 }
+
+func handleGetTaskContext(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+	args := req.Params.Arguments
+	task := getStringArg(args, "task", "")
+	anchor := getStringArg(args, "file_path", "")
+	if task == "" && anchor == "" {
+		return errorResult("provide a task description, a file_path, or both"), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	if index.NodeCount() == 0 {
+		return textResult(emptyIndexMessage(index)), nil
+	}
+	if anchor != "" {
+		if _, _, err := resolveProjectPath(anchor, false); err != nil {
+			return errorResult("Invalid file path: %v", err), nil
+		}
+	}
+	budget := boundedInt(getIntArg(args, "max_tokens", contextpack.DefaultBudget), contextpack.DefaultBudget, 500, contextpack.MaxBudget)
+	maxFiles := boundedInt(getIntArg(args, "max_files", contextpack.DefaultMaxFiles), contextpack.DefaultMaxFiles, 1, 50)
+	semantic, _, _, _ := getSmartSearch()
+	result, err := contextpack.Build(index, contextpack.Request{
+		Task:       task,
+		Anchor:     anchor,
+		Budget:     budget,
+		MaxFiles:   maxFiles,
+		ExtraTerms: conceptTerms(semantic, task),
+	})
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	if task == "" {
+		result.Task = anchor
+	}
+	// The budget already bounds the size; only cap pathological cases.
+	return mcp.NewToolResultText(capOutput(contextpack.Render(result), contextpack.MaxBudget*5, "")), nil
+}
+
+// conceptTerms expands a natural-language query into weighted concept
+// keywords ("auth" -> login, jwt, token, ...).
+func conceptTerms(semantic *smartsearch.SemanticSearch, query string) []indexer.WeightedTerm {
+	terms := make([]indexer.WeightedTerm, 0)
+	concepts := semantic.SearchByConcept(query)
+	if len(concepts) > 2 {
+		concepts = concepts[:2]
+	}
+	for _, concept := range concepts {
+		for _, keyword := range semantic.GetKeywords(concept) {
+			terms = append(terms, indexer.WeightedTerm{Text: keyword, Weight: 0.35})
+		}
+	}
+	return terms
+}
+
+// ---- Sessions ----
 
 func handleCreateSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	sessions := getSessions()
 	if sessions == nil {
-		return mcp.NewToolResultError("Session manager not initialized"), nil
+		return errorResult("session manager not initialized"), nil
 	}
-	projectID := getStringArg(req.Params.Arguments, "project_id", CurrentConfig().ProjectPath)
+	projectPath := CurrentConfig().ProjectPath
+	projectID := getStringArg(req.Params.Arguments, "project_id", projectPath)
 	created, err := sessions.CreateSession(projectID)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to create session: %v", err)), nil
+		return errorResult("Failed to create session: %v", err), nil
 	}
 	if projects := getProjectIndex(); projects != nil {
-		projectPath := CurrentConfig().ProjectPath
 		if err := projects.RecordSession(projectPath, detectLanguage(projectPath)); err != nil {
-			loggerWarn("failed to record session in project history: %v", err)
+			logger.Debug("failed to record session in project history: %v", err)
 		}
 	}
-	return mcp.NewToolResultText(fmt.Sprintf(
-		"Created session: %s\nProject: %s\nCreated at: %s",
-		created.ID, created.ProjectID, created.CreatedAt.Format("2006-01-02 15:04:05"),
-	)), nil
+	return textResult(fmt.Sprintf("Created session: %s\nProject: %s\nCreated at: %s",
+		created.ID, created.ProjectID, created.CreatedAt.Format(time.RFC3339))), nil
 }
 
 func handleGetSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "session_id"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	sessions := getSessions()
 	if sessions == nil {
-		return mcp.NewToolResultError("Session manager not initialized"), nil
+		return errorResult("session manager not initialized"), nil
 	}
 	sessionID := getStringArg(args, "session_id", "")
 	found, ok := sessions.GetSession(sessionID)
 	if !ok {
-		return mcp.NewToolResultText(fmt.Sprintf("Session not found: %s", sessionID)), nil
+		return errorResult("Session not found: %s", sessionID), nil
 	}
-	return mcp.NewToolResultText(fmt.Sprintf(
-		"Session: %s\nProject: %s\nMessages: %d\nCreated: %s\nUpdated: %s",
+	output := fmt.Sprintf("Session: %s\nProject: %s\nMessages: %d\nCreated: %s\nUpdated: %s",
 		found.ID, found.ProjectID, len(found.Messages),
-		found.CreatedAt.Format("2006-01-02 15:04:05"), found.UpdatedAt.Format("2006-01-02 15:04:05"),
-	)), nil
+		found.CreatedAt.Format(time.RFC3339), found.UpdatedAt.Format(time.RFC3339))
+	if len(found.Messages) > 0 {
+		last := found.Messages[len(found.Messages)-1]
+		output += fmt.Sprintf("\nLast message (%s): %s", last.Role, truncate(last.Content, 300))
+	}
+	return textResult(output), nil
 }
 
-func handleListSessions(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+func handleListSessions(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	sessions := getSessions()
 	if sessions == nil {
-		return mcp.NewToolResultError("Session manager not initialized"), nil
+		return errorResult("session manager not initialized"), nil
 	}
+	limit := boundedInt(getIntArg(req.Params.Arguments, "limit", 20), 20, 1, 500)
 	all := sessions.ListSessions()
 	if len(all) == 0 {
-		return mcp.NewToolResultText("No sessions found"), nil
+		return textResult("No sessions yet. Use create_session to start one."), nil
 	}
-	output := fmt.Sprintf("Found %d sessions:\n\n", len(all))
-	for _, item := range all {
-		output += fmt.Sprintf("- %s (project: %s, messages: %d, updated: %s)\n",
-			item.ID, item.ProjectID, len(item.Messages), item.UpdatedAt.Format("2006-01-02 15:04:05"))
+	var out strings.Builder
+	fmt.Fprintf(&out, "%d sessions (most recent first):\n\n", len(all))
+	for index, item := range all {
+		if index >= limit {
+			fmt.Fprintf(&out, "... %d more (raise limit to see them)\n", len(all)-limit)
+			break
+		}
+		fmt.Fprintf(&out, "- %s | %d messages | updated %s\n", item.ID, len(item.Messages), item.UpdatedAt.Format("2006-01-02 15:04"))
+		if len(item.Messages) > 0 {
+			last := item.Messages[len(item.Messages)-1]
+			fmt.Fprintf(&out, "  last %s: %s\n", last.Role, truncate(strings.ReplaceAll(last.Content, "\n", " "), 120))
+		}
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
 }
 
 func handleAddMessage(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "session_id", "role", "content"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	sessionID := getStringArg(args, "session_id", "")
-	role := getStringArg(args, "role", "")
-	content := getStringArg(args, "content", "")
-	if role != "user" && role != "assistant" {
-		return mcp.NewToolResultError("role must be 'user' or 'assistant'"), nil
+		return errorResult("%v", err), nil
 	}
 	sessions := getSessions()
 	if sessions == nil {
-		return mcp.NewToolResultError("Session manager not initialized"), nil
+		return errorResult("session manager not initialized"), nil
 	}
+	sessionID := getStringArg(args, "session_id", "")
+	role := strings.ToLower(getStringArg(args, "role", ""))
+	content, _ := args["content"].(string)
 	if err := sessions.AddMessage(sessionID, role, content); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to add message: %v", err)), nil
+		return errorResult("Failed to add message: %v", err), nil
 	}
-	return mcp.NewToolResultText(fmt.Sprintf("Added %s message to session %s", role, sessionID)), nil
+	return textResult(fmt.Sprintf("Added %s message to session %s", role, sessionID)), nil
 }
 
 func handleGetConversationHistory(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "session_id"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	sessions := getSessions()
 	if sessions == nil {
-		return mcp.NewToolResultError("Session manager not initialized"), nil
+		return errorResult("session manager not initialized"), nil
 	}
 	sessionID := getStringArg(args, "session_id", "")
 	if _, ok := sessions.GetSession(sessionID); !ok {
-		return mcp.NewToolResultText(fmt.Sprintf("Session not found: %s", sessionID)), nil
+		return errorResult("Session not found: %s", sessionID), nil
 	}
 	messages := sessions.GetMessages(sessionID)
 	if len(messages) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No messages in session %s", sessionID)), nil
+		return textResult(fmt.Sprintf("No messages in session %s", sessionID)), nil
 	}
-	output := fmt.Sprintf("Conversation history for session %s:\n\n", sessionID)
-	for _, message := range messages {
-		output += fmt.Sprintf("[%s] %s: %s\n", message.Time.Format("2006-01-02 15:04"), message.Role, message.Content)
+	limit := getIntArg(args, "limit", 0)
+	start := 0
+	if limit > 0 && len(messages) > limit {
+		start = len(messages) - limit
 	}
-	return mcp.NewToolResultText(output), nil
+	var out strings.Builder
+	fmt.Fprintf(&out, "Conversation history for session %s", sessionID)
+	if start > 0 {
+		fmt.Fprintf(&out, " (last %d of %d messages)", len(messages)-start, len(messages))
+	}
+	out.WriteString(":\n\n")
+	for _, message := range messages[start:] {
+		fmt.Fprintf(&out, "[%s] %s: %s\n", message.Time.Format("2006-01-02 15:04"), message.Role, message.Content)
+	}
+	return textResult(out.String()), nil
 }
+
+// ---- Tokens ----
 
 func handleEstimateTokens(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "text"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
-	text := getStringArg(args, "text", "")
+	text, _ := args["text"].(string)
 	count := getCompressor().EstimateTokens(text)
-	return mcp.NewToolResultText(fmt.Sprintf("Estimated tokens: %d (characters: %d)", count, len([]rune(text)))), nil
+	return textResult(fmt.Sprintf("Estimated tokens: %d (characters: %d). Estimate uses ~4 characters per token.", count, len([]rune(text)))), nil
 }
 
 func handleOptimizeContext(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "text"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
-	text := getStringArg(args, "text", "")
+	text, _ := args["text"].(string)
 	maxTokens := boundedInt(getIntArg(args, "max_tokens", 32000), 32000, 1, 200000)
+	level := getStringArg(args, "level", "medium")
+	switch level {
+	case "low", "medium", "high":
+	default:
+		return errorResult("level must be one of: low, medium, high"), nil
+	}
 	compressor := getCompressor()
-	optimized := compressor.OptimizeText(text, maxTokens, "medium")
+	optimized := compressor.OptimizeText(text, maxTokens, level)
 	originalTokens := compressor.EstimateTokens(text)
 	optimizedTokens := compressor.EstimateTokens(optimized)
-	savings := float64(0)
+	savings := 0.0
 	if originalTokens > 0 {
 		savings = float64(originalTokens-optimizedTokens) / float64(originalTokens) * 100
 	}
-	output := fmt.Sprintf(
-		"Original: ~%d tokens\nOptimized: ~%d tokens\nMax budget: %d tokens\nSavings: %.1f%%\n\n%s",
-		originalTokens, optimizedTokens, maxTokens, savings, optimized,
-	)
-	return mcp.NewToolResultText(output), nil
+	truncatedNote := ""
+	if compressor.EstimateTokens(compressor.Compress(text, level)) > maxTokens {
+		truncatedNote = " (truncated to fit the budget)"
+	}
+	return mcp.NewToolResultText(fmt.Sprintf(
+		"Original: ~%d tokens\nOptimized: ~%d tokens%s\nBudget: %d tokens\nSavings: %.1f%%\n\n%s",
+		originalTokens, optimizedTokens, truncatedNote, maxTokens, savings, optimized)), nil
 }
 
 func handleGetTokenStats(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	if err := requireIndexer(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
 	}
-	stats := getIndexer().Stats()
-	return mcp.NewToolResultText(fmt.Sprintf(
-		"Token Statistics:\n- Indexed files: %d\n- Indexed source bytes: %d\n- Estimated total tokens: ~%d",
-		stats.Files, stats.TotalBytes, stats.TotalTokens,
-	)), nil
+	stats := index.Stats()
+	status := index.Status()
+	var out strings.Builder
+	fmt.Fprintf(&out, "Index for %s\n\n", status.Root)
+	fmt.Fprintf(&out, "Indexed files: %d\nSource size: %d KiB\nEstimated tokens (all files): ~%d\n", stats.Files, stats.TotalBytes>>10, stats.TotalTokens)
+	if len(stats.Languages) > 0 {
+		languages := make([]string, 0, len(stats.Languages))
+		for language, count := range stats.Languages {
+			languages = append(languages, fmt.Sprintf("%s %d", language, count))
+		}
+		sort.Strings(languages)
+		fmt.Fprintf(&out, "Languages: %s\n", strings.Join(languages, ", "))
+	}
+	if len(stats.Largest) > 0 {
+		out.WriteString("\nLargest files:\n")
+		for _, file := range stats.Largest {
+			fmt.Fprintf(&out, "  - %s (~%d tokens)\n", file.Path, file.Tokens)
+		}
+	}
+	if !status.LastScan.IsZero() {
+		fmt.Fprintf(&out, "\nLast full scan: %s\n", status.LastScan.Format(time.RFC3339))
+	}
+	persistence := "on disk"
+	if !status.Persistent {
+		persistence = "memory only (" + status.PersistReason + ")"
+	}
+	fmt.Fprintf(&out, "Persistence: %s\n", persistence)
+	return textResult(out.String()), nil
 }
 
+// ---- Monorepo ----
+
 func handleDetectMonorepo(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
-	path := getStringArg(req.Params.Arguments, "path", CurrentConfig().ProjectPath)
-	absolute, _, err := resolveProjectPath(path, true)
+	target := getStringArg(req.Params.Arguments, "path", "")
+	absolute, _, err := resolveProjectPath(target, true)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid path: %v", err)), nil
+		return errorResult("Invalid path: %v", err), nil
 	}
 	projects, err := getMonorepoDetector().Detect(absolute)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to detect monorepo: %v", err)), nil
+		return errorResult("Failed to detect monorepo: %v", err), nil
 	}
 	if len(projects) == 0 {
-		return mcp.NewToolResultText("No project markers found at: " + absolute), nil
+		return textResult("No project markers (go.mod, package.json, Cargo.toml, pyproject.toml, ...) found at: " + absolute), nil
 	}
 	if len(projects) == 1 {
-		return mcp.NewToolResultText(fmt.Sprintf(
-			"Single project detected:\n\n- Name: %s\n- Type: %s\n- Language: %s\n- Path: %s",
-			projects[0].Name, projects[0].Type, projects[0].Language, projects[0].Path,
-		)), nil
+		return textResult(fmt.Sprintf("Single project detected:\n\n- Name: %s\n- Type: %s\n- Language: %s\n- Path: %s",
+			projects[0].Name, projects[0].Type, projects[0].Language, projects[0].Path)), nil
 	}
-	output := fmt.Sprintf("Monorepo detected with %d projects:\n\n", len(projects))
+	var out strings.Builder
+	fmt.Fprintf(&out, "Monorepo detected with %d projects:\n\n", len(projects))
 	for index, item := range projects {
-		output += fmt.Sprintf("%d. %s (%s)\n   Path: %s\n", index+1, item.Name, item.Language, item.Path)
+		fmt.Fprintf(&out, "%d. %s (%s)\n   Path: %s\n", index+1, item.Name, item.Language, item.Path)
 		if len(item.Modules) > 0 {
-			output += fmt.Sprintf("   Modules: %d\n", len(item.Modules))
+			fmt.Fprintf(&out, "   Workspaces: %d\n", len(item.Modules))
 		}
 	}
-	output += fmt.Sprintf("\nMonorepo type: %s", monorepo.DetectMonorepoType(absolute))
-	return mcp.NewToolResultText(output), nil
+	if kind := monorepo.DetectMonorepoType(absolute); kind != "" {
+		fmt.Fprintf(&out, "\nMonorepo type: %s", kind)
+	}
+	return textResult(out.String()), nil
 }
 
 func handleGetProjectInfo(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "path"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	absolute, _, err := resolveProjectPath(getStringArg(args, "path", ""), true)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid path: %v", err)), nil
+		return errorResult("Invalid path: %v", err), nil
 	}
 	indicators := []string{"package.json", "go.mod", "Cargo.toml", "pyproject.toml", "requirements.txt", "Pipfile"}
 	found := getMonorepoDetector().DetectProject(absolute, indicators)
 	if found == nil {
-		return mcp.NewToolResultText(fmt.Sprintf("No project found at: %s", absolute)), nil
+		return textResult(fmt.Sprintf("No project found at: %s", absolute)), nil
 	}
 	output := fmt.Sprintf("Project: %s\nType: %s\nLanguage: %s\nPath: %s\n", found.Name, found.Type, found.Language, found.Path)
 	if len(found.Modules) > 0 {
-		output += "\nModules:\n"
+		output += "\nWorkspaces:\n"
 		for _, module := range found.Modules {
 			output += "  - " + module + "\n"
 		}
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(output), nil
 }
 
 func truncate(value string, maxLen int) string {
@@ -416,14 +692,16 @@ func truncate(value string, maxLen int) string {
 	return string(runes[:maxLen]) + "..."
 }
 
+// ---- Analysis ----
+
 func handleAnalyzeCode(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "file_path"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	absolute, relative, content, err := readProjectFile(getStringArg(args, "file_path", ""))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to read file: %v", err)), nil
+		return errorResult("Failed to read file: %v", err), nil
 	}
 	includePatterns := getBoolArg(args, "include_patterns", true)
 	includeSummary := getBoolArg(args, "include_summary", true)
@@ -436,84 +714,96 @@ func handleAnalyzeCode(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToo
 		output += summarizer.GenerateQuickSummary(summary) + "\n"
 	}
 	if includePatterns {
-		matches := patterns.AnalyzeFile(content)
-		output += formatPatternMatches(matches)
+		output += formatPatternMatches(patterns.AnalyzeFile(content))
 		output += "\n" + refactoring.GenerateReport(refactoring.AnalyzeFile(content))
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(output), nil
 }
 
 func handleSemanticSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "query"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
+	}
+	index, err := freshIndexer()
+	if err != nil {
+		return errorResult("%v", err), nil
+	}
+	if index.NodeCount() == 0 {
+		return textResult(emptyIndexMessage(index)), nil
 	}
 	query := getStringArg(args, "query", "")
-	filePath := getStringArg(args, "file_path", "")
-	if err := requireIndexer(); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
-	}
-	absolute := ""
-	if filePath != "" {
-		resolved, _, err := resolveProjectPath(filePath, true)
-		if err != nil {
-			return mcp.NewToolResultError(fmt.Sprintf("Invalid file path: %v", err)), nil
+	scope := getStringArg(args, "file_path", getStringArg(args, "scope", ""))
+	if scope != "" {
+		if _, _, err := resolveProjectPath(scope, true); err != nil {
+			return errorResult("Invalid file path: %v", err), nil
 		}
-		absolute = resolved
 	}
-
+	limit := boundedInt(getIntArg(args, "limit", 10), 10, 1, 50)
 	semantic, _, _, _ := getSmartSearch()
 	concepts := semantic.SearchByConcept(query)
-	terms := semantic.QueryTerms(query, concepts)
-	results := getIndexer().SearchTerms(terms, absolute, 10)
-	if len(results) == 0 {
-		results = getIndexer().SearchScoped(query, absolute, 10)
-	}
+	results := index.Search(indexer.SearchOptions{
+		Query:      query,
+		Scope:      scope,
+		Limit:      limit,
+		ExtraTerms: conceptTerms(semantic, query),
+	})
 
-	output := fmt.Sprintf("Semantic search for: %q\n\n", query)
+	title := fmt.Sprintf("Semantic search for %q", query)
 	if len(concepts) > 0 {
-		output += "Matched concepts: " + strings.Join(concepts, ", ") + "\n\n"
+		shown := concepts
+		if len(shown) > 2 {
+			shown = shown[:2]
+		}
+		title += " (concepts: " + strings.Join(shown, ", ") + ")"
 	}
 	if len(results) == 0 {
-		output += "No indexed files matched. Run index_project first or try a different concept."
-		return mcp.NewToolResultText(output), nil
+		return textResult(title + ":\n\nNo matching files. Try other words or search_codebase for exact identifiers."), nil
 	}
-	output += fmt.Sprintf("Found %d matching files:\n", len(results))
-	for index, result := range results {
-		location := result.FilePath
-		if result.Line > 0 {
-			location = fmt.Sprintf("%s:%d", location, result.Line)
-		}
-		output += fmt.Sprintf("%d. %s\n   %s\n", index+1, location, result.Match)
-	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(formatSearchResults(title, results)), nil
 }
 
 func handleGetCodeSummary(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "file_path"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	absolute, relative, content, err := readProjectFile(getStringArg(args, "file_path", ""))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to read file: %v", err)), nil
+		return errorResult("Failed to read file: %v", err), nil
 	}
 	_, summarizer, _, _ := getSmartSearch()
 	imports, exports := indexedMetadata(absolute)
 	summary := summarizer.SummarizeFile(relative, content, imports, exports)
-	return mcp.NewToolResultText(summarizer.GenerateQuickSummary(summary)), nil
+	output := summarizer.GenerateQuickSummary(summary)
+	if file, ok := indexedFile(absolute); ok && len(file.Symbols) > 0 {
+		output += "\nTop-level symbols:\n"
+		for index, symbol := range file.Symbols {
+			if index >= 40 {
+				output += fmt.Sprintf("  ... %d more\n", len(file.Symbols)-40)
+				break
+			}
+			output += fmt.Sprintf("  - %s %s (line %d)\n", symbol.Type, symbol.Name, symbol.Location.Line)
+		}
+	}
+	return textResult(output), nil
 }
 
 func handleDetectPatterns(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "file_path"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	_, relative, content, err := readProjectFile(getStringArg(args, "file_path", ""))
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to read file: %v", err)), nil
+		return errorResult("Failed to read file: %v", err), nil
 	}
 	category := getStringArg(args, "category", "all")
+	switch category {
+	case "all", "security", "quality", "style", "maintainability":
+	default:
+		return errorResult("category must be one of: all, security, quality, style, maintainability"), nil
+	}
 	_, _, detector, _ := getSmartSearch()
 	matches := detector.AnalyzeFile(content)
 	if category != "all" {
@@ -526,120 +816,153 @@ func handleDetectPatterns(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 		matches = filtered
 	}
 	if len(matches) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No patterns detected in %s", relative)), nil
+		return textResult(fmt.Sprintf("No patterns detected in %s", relative)), nil
 	}
-	return mcp.NewToolResultText(fmt.Sprintf("Pattern Detection Results for: %s\n\n%s", relative, formatPatternMatches(matches))), nil
+	return textResult(fmt.Sprintf("Pattern detection for %s:\n\n%s", relative, formatPatternMatches(matches))), nil
+}
+
+// ---- Git ----
+
+func gitUnavailable() *mcp.CallToolResult {
+	return errorResult("Git tools are unavailable: %s is not inside a git repository, or git is not installed.", CurrentConfig().ProjectPath)
+}
+
+// repoRelative converts a user path to the project-relative form git expects.
+func repoRelative(filePath string) (string, error) {
+	_, rel, err := resolveProjectPath(filePath, false)
+	if err != nil {
+		return "", err
+	}
+	return rel, nil
 }
 
 func handleGetGitInfo(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	analyzer := getGitAnalyzer()
 	if analyzer == nil {
-		return mcp.NewToolResultText("Git analyzer not initialized. Project may not be a git repository."), nil
+		return gitUnavailable(), nil
 	}
 	info, err := analyzer.GetRepoInfo()
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to get git info: %v", err)), nil
+		return errorResult("Failed to get git info: %v", err), nil
 	}
-	output := fmt.Sprintf("Git Repository: %s\n\n", info.Root)
-	output += fmt.Sprintf("Active branch: %s\n\n", info.ActiveBranch)
+	var out strings.Builder
+	fmt.Fprintf(&out, "Git repository: %s\nActive branch: %s\n", info.Root, info.ActiveBranch)
+	if len(info.Remotes) > 0 {
+		fmt.Fprintf(&out, "Remotes: %s\n", strings.Join(info.Remotes, ", "))
+	}
 	if len(info.Branches) > 0 {
-		output += "Branches:\n"
-		for _, branch := range info.Branches {
+		out.WriteString("\nBranches:\n")
+		for index, branch := range info.Branches {
+			if index >= 50 {
+				fmt.Fprintf(&out, "  ... %d more\n", len(info.Branches)-50)
+				break
+			}
 			marker := " "
 			if branch.IsActive {
 				marker = "*"
 			}
-			output += fmt.Sprintf("  %s %s\n", marker, branch.Name)
+			fmt.Fprintf(&out, "  %s %s\n", marker, branch.Name)
 		}
-		output += "\n"
 	}
-	if len(info.Remotes) > 0 {
-		output += fmt.Sprintf("Remotes: %s\n", strings.Join(info.Remotes, ", "))
+	if status, err := analyzer.GetCurrentChanges(); err == nil {
+		if strings.TrimSpace(status) == "" {
+			out.WriteString("\nWorking tree: clean\n")
+		} else {
+			lines := strings.Split(status, "\n")
+			fmt.Fprintf(&out, "\nUncommitted changes (%d files):\n", len(lines))
+			for index, line := range lines {
+				if index >= 50 {
+					fmt.Fprintf(&out, "  ... %d more\n", len(lines)-50)
+					break
+				}
+				fmt.Fprintf(&out, "  %s\n", line)
+			}
+		}
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
+}
+
+func formatCommits(title string, commits []git.Commit) string {
+	var out strings.Builder
+	out.WriteString(title + ":\n\n")
+	for _, commit := range commits {
+		fmt.Fprintf(&out, "%s | %s | %s\n  %s\n\n", shortHash(commit.Hash), commit.Author, commit.Date.Format("2006-01-02 15:04"), commit.Message)
+	}
+	return out.String()
 }
 
 func handleGetCommits(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	analyzer := getGitAnalyzer()
 	if analyzer == nil {
-		return mcp.NewToolResultText("Git analyzer not initialized. Project may not be a git repository."), nil
+		return gitUnavailable(), nil
 	}
 	limit := boundedInt(getIntArg(req.Params.Arguments, "limit", 10), 10, 1, 200)
 	commits, err := analyzer.GetCommits(limit)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to get commits: %v", err)), nil
+		return errorResult("Failed to get commits: %v", err), nil
 	}
 	if len(commits) == 0 {
-		return mcp.NewToolResultText("No commits found"), nil
+		return textResult("No commits yet"), nil
 	}
-	output := fmt.Sprintf("Recent %d commits:\n\n", len(commits))
-	for _, commit := range commits {
-		output += fmt.Sprintf("%s | %s | %s\n  %s\n\n", shortHash(commit.Hash), commit.Author, commit.Date.Format("2006-01-02"), commit.Message)
-	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(formatCommits(fmt.Sprintf("Recent %d commits", len(commits)), commits)), nil
 }
 
 func handleGetFileHistory(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "file_path"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	analyzer := getGitAnalyzer()
 	if analyzer == nil {
-		return mcp.NewToolResultText("Git analyzer not initialized. Project may not be a git repository."), nil
+		return gitUnavailable(), nil
 	}
-	filePath := getStringArg(args, "file_path", "")
+	filePath, err := repoRelative(getStringArg(args, "file_path", ""))
+	if err != nil {
+		return errorResult("Invalid file path: %v", err), nil
+	}
 	limit := boundedInt(getIntArg(args, "limit", 10), 10, 1, 200)
 	commits, err := analyzer.GetFileHistory(filePath, limit)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to get file history: %v", err)), nil
+		return errorResult("Failed to get file history: %v", err), nil
 	}
 	if len(commits) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No history found for: %s", filePath)), nil
+		return textResult(fmt.Sprintf("No commits touch %s (it may be untracked).", filePath)), nil
 	}
-	output := fmt.Sprintf("History for %s (%d commits):\n\n", filePath, len(commits))
-	for _, commit := range commits {
-		output += fmt.Sprintf("%s | %s | %s\n  %s\n\n", shortHash(commit.Hash), commit.Author, commit.Date.Format("2006-01-02"), commit.Message)
-	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(formatCommits(fmt.Sprintf("History for %s (%d commits, follows renames)", filePath, len(commits)), commits)), nil
 }
 
 func handleSearchCommits(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "query"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	analyzer := getGitAnalyzer()
 	if analyzer == nil {
-		return mcp.NewToolResultText("Git analyzer not initialized. Project may not be a git repository."), nil
+		return gitUnavailable(), nil
 	}
 	query := getStringArg(args, "query", "")
 	limit := boundedInt(getIntArg(args, "limit", 10), 10, 1, 200)
 	commits, err := analyzer.SearchCommits(query, limit)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to search commits: %v", err)), nil
+		return errorResult("Failed to search commits: %v", err), nil
 	}
 	if len(commits) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No commits matching: %s", query)), nil
+		return textResult(fmt.Sprintf("No commit messages match %q", query)), nil
 	}
-	output := fmt.Sprintf("Commits matching %q (%d):\n\n", query, len(commits))
-	for _, commit := range commits {
-		output += fmt.Sprintf("%s | %s | %s\n  %s\n\n", shortHash(commit.Hash), commit.Author, commit.Date.Format("2006-01-02"), commit.Message)
-	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(formatCommits(fmt.Sprintf("Commits matching %q (%d)", query, len(commits)), commits)), nil
 }
 
 func handleGetContributors(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	analyzer := getGitAnalyzer()
 	if analyzer == nil {
-		return mcp.NewToolResultText("Git analyzer not initialized. Project may not be a git repository."), nil
+		return gitUnavailable(), nil
 	}
 	contributors, err := analyzer.GetContributors()
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to get contributors: %v", err)), nil
+		return errorResult("Failed to get contributors: %v", err), nil
 	}
 	if len(contributors) == 0 {
-		return mcp.NewToolResultText("No contributors found"), nil
+		return textResult("No contributors found"), nil
 	}
 	type contributor struct {
 		name  string
@@ -655,176 +978,203 @@ func handleGetContributors(_ context.Context, _ mcp.CallToolRequest) (*mcp.CallT
 		}
 		return ordered[i].name < ordered[j].name
 	})
-	output := fmt.Sprintf("Contributors (%d):\n\n", len(ordered))
-	for _, item := range ordered {
-		output += fmt.Sprintf("  %s: %d commits\n", item.name, item.count)
+	var out strings.Builder
+	fmt.Fprintf(&out, "Contributors (%d):\n\n", len(ordered))
+	for index, item := range ordered {
+		if index >= 100 {
+			fmt.Fprintf(&out, "  ... %d more\n", len(ordered)-100)
+			break
+		}
+		fmt.Fprintf(&out, "  %s: %d commits\n", item.name, item.count)
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
 }
 
 func handleGetDiff(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	analyzer := getGitAnalyzer()
 	if analyzer == nil {
-		return mcp.NewToolResultText("Git analyzer not initialized. Project may not be a git repository."), nil
+		return gitUnavailable(), nil
 	}
-	from := getStringArg(req.Params.Arguments, "from", "")
-	to := getStringArg(req.Params.Arguments, "to", "")
-	diff, err := analyzer.GetDiff(from, to)
+	args := req.Params.Arguments
+	from := getStringArg(args, "from", "")
+	to := getStringArg(args, "to", "")
+	paths := []string{}
+	if filePath := getStringArg(args, "file_path", ""); filePath != "" {
+		rel, err := repoRelative(filePath)
+		if err != nil {
+			return errorResult("Invalid file path: %v", err), nil
+		}
+		paths = append(paths, rel)
+	}
+	diff, err := analyzer.GetDiff(from, to, paths...)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to get diff: %v", err)), nil
+		return errorResult("Failed to get diff: %v", err), nil
 	}
 	if strings.TrimSpace(diff) == "" {
-		return mcp.NewToolResultText("No diff available"), nil
+		return textResult("No differences."), nil
 	}
-	return mcp.NewToolResultText(diff), nil
+	return mcp.NewToolResultText(capOutput(diff, maxDiffRunes, "pass file_path or a narrower from/to range")), nil
 }
 
 func handleGetChangedFiles(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "commit_hash"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	analyzer := getGitAnalyzer()
 	if analyzer == nil {
-		return mcp.NewToolResultText("Git analyzer not initialized. Project may not be a git repository."), nil
+		return gitUnavailable(), nil
 	}
 	commitHash := getStringArg(args, "commit_hash", "")
 	changes, err := analyzer.GetChangedFiles(commitHash)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to get changed files: %v", err)), nil
+		return errorResult("Failed to get changed files: %v", err), nil
 	}
 	if len(changes) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No files changed in commit: %s", commitHash)), nil
+		return textResult(fmt.Sprintf("Commit %s changes no files.", commitHash)), nil
 	}
-	output := fmt.Sprintf("Files changed in %s:\n\n", shortHash(commitHash))
+	var out strings.Builder
+	fmt.Fprintf(&out, "Files changed in %s (%d):\n\n", shortHash(commitHash), len(changes))
 	for _, change := range changes {
-		output += fmt.Sprintf("  %s: %s\n", change.Type, change.File)
+		fmt.Fprintf(&out, "  %s: %s\n", change.Type, change.File)
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
 }
+
+// ---- Cross-project history ----
 
 func handleListProjects(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	projects := getProjectIndex()
 	if projects == nil {
-		return mcp.NewToolResultError("Project index not initialized"), nil
+		return errorResult("project history is unavailable (see server logs)"), nil
 	}
 	limit := boundedInt(getIntArg(req.Params.Arguments, "limit", 10), 10, 1, 100)
 	recent := projects.GetRecentProjects(limit)
 	if len(recent) == 0 {
-		return mcp.NewToolResultText("No projects found. Index a project or create a session first."), nil
+		return textResult("No projects recorded yet. Projects are recorded when they are indexed or a session is created."), nil
 	}
-	output := fmt.Sprintf("Recent projects (%d):\n\n", len(recent))
+	var out strings.Builder
+	fmt.Fprintf(&out, "Recent projects (%d):\n\n", len(recent))
 	for _, item := range recent {
-		output += fmt.Sprintf("- %s\n  Path: %s\n  Language: %s\n", item.Name, item.Path, item.Language)
-		if !item.LastSession.IsZero() {
-			output += fmt.Sprintf("  Last session: %s\n", item.LastSession.Format("2006-01-02 15:04"))
+		fmt.Fprintf(&out, "- %s\n  Path: %s\n  Language: %s\n", item.Name, item.Path, item.Language)
+		if !item.LastIndexed.IsZero() {
+			fmt.Fprintf(&out, "  Last indexed: %s (%d files)\n", item.LastIndexed.Format("2006-01-02 15:04"), item.IndexedFiles)
 		}
-		output += fmt.Sprintf("  Sessions: %d\n", item.SessionCount)
+		if item.SessionCount > 0 {
+			fmt.Fprintf(&out, "  Sessions: %d (last %s)\n", item.SessionCount, item.LastSession.Format("2006-01-02 15:04"))
+		}
 		if item.LastWork != "" {
-			output += fmt.Sprintf("  Last work: %s\n", item.LastWork)
+			fmt.Fprintf(&out, "  Last work: %s\n", item.LastWork)
 		}
-		output += "\n"
+		out.WriteString("\n")
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
 }
 
 func handleSearchProjects(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	args := req.Params.Arguments
 	if err := validateRequired(args, "query"); err != nil {
-		return mcp.NewToolResultError(err.Error()), nil
+		return errorResult("%v", err), nil
 	}
 	projects := getProjectIndex()
 	if projects == nil {
-		return mcp.NewToolResultError("Project index not initialized"), nil
+		return errorResult("project history is unavailable (see server logs)"), nil
 	}
 	query := getStringArg(args, "query", "")
 	matches := projects.SearchProjects(query)
 	if len(matches) == 0 {
-		return mcp.NewToolResultText(fmt.Sprintf("No projects matching: %s", query)), nil
+		return textResult(fmt.Sprintf("No projects match %q", query)), nil
 	}
-	output := fmt.Sprintf("Projects matching %q (%d):\n\n", query, len(matches))
+	var out strings.Builder
+	fmt.Fprintf(&out, "Projects matching %q (%d):\n\n", query, len(matches))
 	for _, item := range matches {
-		output += fmt.Sprintf("- %s\n  Path: %s\n  Language: %s\n", item.Name, item.Path, item.Language)
+		fmt.Fprintf(&out, "- %s\n  Path: %s\n  Language: %s\n", item.Name, item.Path, item.Language)
 		if item.LastWork != "" {
-			output += fmt.Sprintf("  Last work: %s\n", item.LastWork)
+			fmt.Fprintf(&out, "  Last work: %s\n", item.LastWork)
 		}
-		output += "\n"
+		out.WriteString("\n")
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
 }
 
 func handleRegisterProject(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	projects := getProjectIndex()
 	if projects == nil {
-		return mcp.NewToolResultError("Project index not initialized"), nil
+		return errorResult("project history is unavailable (see server logs)"), nil
 	}
-	path := getStringArg(req.Params.Arguments, "path", CurrentConfig().ProjectPath)
-	absolute, _, err := resolveProjectPath(path, true)
+	args := req.Params.Arguments
+	absolute, _, err := resolveProjectPath(getStringArg(args, "path", ""), true)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid project path: %v", err)), nil
+		return errorResult("Invalid project path: %v", err), nil
 	}
-	language := getStringArg(req.Params.Arguments, "language", "")
-	if language == "" {
-		language = detectLanguage(absolute)
-	}
-	lastWork := getStringArg(req.Params.Arguments, "last_work", "")
+	language := getStringArg(args, "language", detectLanguage(absolute))
+	lastWork := getStringArg(args, "last_work", "")
 	if err := projects.RegisterProject(absolute, language, lastWork); err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Failed to register project: %v", err)), nil
+		return errorResult("Failed to register project: %v", err), nil
 	}
-	return mcp.NewToolResultText(fmt.Sprintf("Registered project: %s\nLanguage: %s", absolute, language)), nil
+	output := fmt.Sprintf("Registered project: %s\nLanguage: %s", absolute, language)
+	if lastWork != "" {
+		output += "\nLast work: " + lastWork
+	}
+	return textResult(output), nil
 }
 
 func handleGetProjectActivity(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
 	projects := getProjectIndex()
 	if projects == nil {
-		return mcp.NewToolResultError("Project index not initialized"), nil
+		return errorResult("project history is unavailable (see server logs)"), nil
 	}
-	path := getStringArg(req.Params.Arguments, "path", CurrentConfig().ProjectPath)
-	absolute, _, err := resolveProjectPath(path, true)
+	absolute, _, err := resolveProjectPath(getStringArg(req.Params.Arguments, "path", ""), true)
 	if err != nil {
-		return mcp.NewToolResultError(fmt.Sprintf("Invalid project path: %v", err)), nil
+		return errorResult("Invalid project path: %v", err), nil
 	}
 	item, ok := projects.GetProject(absolute)
 	if !ok {
-		return mcp.NewToolResultText(fmt.Sprintf("Project not in index: %s", absolute)), nil
+		return textResult(fmt.Sprintf("Project not recorded yet: %s. Index it or create a session first.", absolute)), nil
 	}
-	output := fmt.Sprintf("Activity for %s:\n\n", item.Name)
-	output += fmt.Sprintf("Language: %s\n", item.Language)
-	output += fmt.Sprintf("Total sessions: %d\n", item.SessionCount)
+	var out strings.Builder
+	fmt.Fprintf(&out, "Activity for %s (%s)\n\nLanguage: %s\nSessions: %d\n", item.Name, item.Path, item.Language, item.SessionCount)
 	if !item.LastSession.IsZero() {
-		output += fmt.Sprintf("Last session: %s\n", item.LastSession.Format("2006-01-02 15:04"))
+		fmt.Fprintf(&out, "Last session: %s\n", item.LastSession.Format("2006-01-02 15:04"))
+	}
+	if !item.LastIndexed.IsZero() {
+		fmt.Fprintf(&out, "Last indexed: %s (%d files)\n", item.LastIndexed.Format("2006-01-02 15:04"), item.IndexedFiles)
 	}
 	if item.LastWork != "" {
-		output += fmt.Sprintf("Last work: %s\n", item.LastWork)
+		fmt.Fprintf(&out, "Last work: %s\n", item.LastWork)
 	}
 	if sessions := getSessions(); sessions != nil {
-		matching := make([]*sessionView, 0)
-		for _, session := range sessions.ListSessions() {
-			if session.ProjectID == item.Path || session.ProjectID == item.Name {
-				matching = append(matching, &sessionView{ID: session.ID, Messages: len(session.Messages)})
+		matching := make([]*session.Session, 0)
+		for _, candidate := range sessions.ListSessions() {
+			if candidate.ProjectID == item.Path || candidate.ProjectID == item.Name {
+				matching = append(matching, candidate)
 			}
 		}
 		if len(matching) > 0 {
-			output += "\nRecent sessions:\n"
-			for _, session := range matching {
-				output += fmt.Sprintf("- %s (%d messages)\n", session.ID, session.Messages)
+			out.WriteString("\nRecent sessions:\n")
+			for index, candidate := range matching {
+				if index >= 10 {
+					break
+				}
+				fmt.Fprintf(&out, "- %s (%d messages, updated %s)\n", candidate.ID, len(candidate.Messages), candidate.UpdatedAt.Format("2006-01-02 15:04"))
 			}
 		}
 	}
-	return mcp.NewToolResultText(output), nil
+	return textResult(out.String()), nil
 }
 
-type sessionView struct {
-	ID       string
-	Messages int
+// ---- helpers ----
+
+func indexedFile(absolutePath string) (graph.FileSnapshot, bool) {
+	index := getIndexer()
+	if index == nil {
+		return graph.FileSnapshot{}, false
+	}
+	return index.GetFileInfo(absolutePath)
 }
 
 func indexedMetadata(absolutePath string) ([]string, []string) {
-	index := getIndexer()
-	if index == nil {
-		return []string{}, []string{}
-	}
-	file, ok := index.GetFileInfo(absolutePath)
+	file, ok := indexedFile(absolutePath)
 	if !ok {
 		return []string{}, []string{}
 	}
@@ -833,7 +1183,7 @@ func indexedMetadata(absolutePath string) ([]string, []string) {
 
 func formatPatternMatches(matches []smartsearch.PatternMatch) string {
 	if len(matches) == 0 {
-		return "No obvious patterns detected"
+		return "No obvious issues detected.\n"
 	}
 	byCategory := make(map[string][]smartsearch.PatternMatch)
 	for _, match := range matches {
@@ -844,16 +1194,20 @@ func formatPatternMatches(matches []smartsearch.PatternMatch) string {
 		categories = append(categories, category)
 	}
 	sort.Strings(categories)
-	output := ""
+	var out strings.Builder
 	for _, category := range categories {
 		items := byCategory[category]
-		output += fmt.Sprintf("=== %s (%d) ===\n", category, len(items))
-		for _, match := range items {
-			output += fmt.Sprintf("  [%s] Line %d: %s\n", match.Severity, match.Line, match.Content)
+		fmt.Fprintf(&out, "=== %s (%d) ===\n", category, len(items))
+		for index, match := range items {
+			if index >= 50 {
+				fmt.Fprintf(&out, "  ... %d more\n", len(items)-50)
+				break
+			}
+			fmt.Fprintf(&out, "  [%s] line %d %s: %s\n", match.Severity, match.Line, match.Pattern, truncate(match.Content, 160))
 		}
-		output += "\n"
+		out.WriteString("\n")
 	}
-	return output
+	return out.String()
 }
 
 func shortHash(hash string) string {
@@ -861,8 +1215,4 @@ func shortHash(hash string) string {
 		return hash
 	}
 	return hash[:7]
-}
-
-func loggerWarn(format string, args ...interface{}) {
-	logger.Warn(format, args...)
 }
