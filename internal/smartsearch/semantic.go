@@ -130,7 +130,7 @@ func (s *SemanticSearch) SearchByConcept(query string) []string {
 	if query == "" {
 		return []string{}
 	}
-	queryWords := tokenSet(query)
+	queryWords := meaningfulWords(query)
 	type scored struct {
 		name  string
 		score int
@@ -143,24 +143,33 @@ func (s *SemanticSearch) SearchByConcept(query string) []string {
 		switch {
 		case query == concept.Name || query == name:
 			score = 100
-		case tokenContainsAll(queryWords, tokenSet(name)):
-			score = 90
+		case query == strings.Join(strings.Fields(name), " "):
+			score = 95
 		}
+
+		conceptWords := tokenSet(name)
 		for _, keyword := range concept.Keywords {
-			keywordWords := tokenSet(keyword)
-			switch {
-			case query == keyword:
-				if score < 95 {
-					score = 95
-				}
-			case tokenContainsAll(queryWords, keywordWords):
-				if score < 80 {
-					score = 80
-				}
-			case len(query) >= 4 && strings.HasPrefix(keyword, query):
-				if score < 60 {
-					score = 60
-				}
+			if query == keyword {
+				score = 95
+			}
+			for word := range tokenSet(keyword) {
+				conceptWords[word] = true
+			}
+		}
+
+		matched := 0
+		for word := range queryWords {
+			if conceptWords[word] {
+				matched++
+			}
+		}
+		if matched > 0 {
+			wordScore := 40 + matched*10
+			if matched == len(queryWords) {
+				wordScore += 15
+			}
+			if wordScore > score {
+				score = wordScore
 			}
 		}
 		if score > 0 {
@@ -239,16 +248,39 @@ func tokenSet(text string) map[string]bool {
 	return words
 }
 
-func tokenContainsAll(needles, haystack map[string]bool) bool {
-	if len(needles) == 0 {
-		return false
-	}
-	for word := range needles {
-		if !haystack[word] {
-			return false
+var stopWords = map[string]bool{
+	"a": true, "an": true, "and": true, "are": true, "as": true, "at": true,
+	"be": true, "by": true, "code": true, "does": true, "file": true, "files": true,
+	"find": true, "for": true, "from": true, "how": true, "in": true, "is": true,
+	"it": true, "me": true, "of": true, "on": true, "or": true, "show": true,
+	"that": true, "the": true, "this": true, "to": true, "was": true, "what": true,
+	"when": true, "where": true, "which": true, "with": true, "work": true,
+	"works": true, "working": true,
+}
+
+func meaningfulWords(text string) map[string]bool {
+	all := tokenSet(text)
+	meaningful := make(map[string]bool)
+	for word := range all {
+		if len(word) > 1 && !stopWords[word] {
+			meaningful[word] = true
 		}
 	}
-	return true
+	if len(meaningful) == 0 {
+		return all
+	}
+	return meaningful
+}
+
+func normalizeToken(word string) string {
+	if len(word) > 4 && strings.HasSuffix(word, "ies") {
+		return strings.TrimSuffix(word, "ies") + "y"
+	}
+	if len(word) > 3 && strings.HasSuffix(word, "s") &&
+		!strings.HasSuffix(word, "ss") && !strings.HasSuffix(word, "us") && !strings.HasSuffix(word, "is") {
+		return strings.TrimSuffix(word, "s")
+	}
+	return word
 }
 
 func splitWords(text string) []string {
@@ -257,7 +289,7 @@ func splitWords(text string) []string {
 	start := -1
 	flush := func(end int) {
 		if start >= 0 && end > start {
-			words = append(words, strings.ToLower(string(runes[start:end])))
+			words = append(words, normalizeToken(strings.ToLower(string(runes[start:end]))))
 		}
 		start = -1
 	}

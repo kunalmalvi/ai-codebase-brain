@@ -22,6 +22,7 @@ type FileWatcher struct {
 	mu        sync.Mutex
 	started   bool
 	closed    bool
+	root      string
 	done      chan struct{}
 	wg        sync.WaitGroup
 	closeOnce sync.Once
@@ -59,7 +60,13 @@ func (w *FileWatcher) Start(root string) error {
 	if err != nil {
 		return err
 	}
+	w.mu.Lock()
+	w.root = absoluteRoot
+	w.mu.Unlock()
 	if err := w.addTree(absoluteRoot); err != nil {
+		w.mu.Lock()
+		w.started = false
+		w.mu.Unlock()
 		return err
 	}
 	w.wg.Add(1)
@@ -113,7 +120,7 @@ func (w *FileWatcher) run() {
 			if event.Op&fsnotify.Chmod != 0 && event.Op&(fsnotify.Create|fsnotify.Write|fsnotify.Remove|fsnotify.Rename) == 0 {
 				continue
 			}
-			if shouldIgnore(event.Name) {
+			if w.isIgnored(event.Name) {
 				continue
 			}
 			if event.Has(fsnotify.Create) {
@@ -191,16 +198,32 @@ func (w *FileWatcher) addTree(root string) error {
 		if !entry.IsDir() {
 			return nil
 		}
-		if shouldIgnore(filePath) {
+		if shouldIgnore(root, filePath) {
 			return filepath.SkipDir
 		}
 		return w.watcher.Add(filePath)
 	})
 }
 
-func shouldIgnore(filePath string) bool {
-	clean := filepath.Clean(filePath)
-	for _, part := range strings.Split(clean, string(filepath.Separator)) {
+func (w *FileWatcher) isIgnored(filePath string) bool {
+	w.mu.Lock()
+	root := w.root
+	w.mu.Unlock()
+	return shouldIgnore(root, filePath)
+}
+
+func shouldIgnore(root, filePath string) bool {
+	rel, err := filepath.Rel(root, filePath)
+	if err != nil {
+		return true
+	}
+	if rel == "." {
+		return false
+	}
+	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+		return true
+	}
+	for _, part := range strings.Split(filepath.Clean(rel), string(filepath.Separator)) {
 		if part == ".git" || part == ".ai-coder-context" || part == "node_modules" ||
 			part == "vendor" || part == "__pycache__" || part == "target" ||
 			part == "dist" || part == "build" {

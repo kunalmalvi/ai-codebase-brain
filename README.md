@@ -17,9 +17,9 @@ AI Codebase Brain is a [Model Context Protocol (MCP)](https://modelcontextprotoc
 | Feature | Description |
 |---------|-------------|
 | **Dependency Graph** | Maps imports, exports, and module relationships across the codebase |
-| **Smart Search** | Semantic search by concept (auth, database, API) rather than just keywords |
+| **Smart Search** | Ranked path, symbol, and content search plus concept-based semantic search |
 | **Session Persistence** | Remembers conversation context across restarts |
-| **Token Optimization** | Reduces token usage by 20-40% through compression |
+| **Token Optimization** | Deterministic compression with strict token budgets |
 | **Multi-language** | Supports Go, JavaScript, TypeScript, Python, Rust |
 | **Monorepo Detection** | Identifies npm workspaces, Lerna, Nx, pnpm workspaces |
 | **Git Tools** | Commit history, file history, diff, contributors |
@@ -54,7 +54,7 @@ go build -o ai-codebase-brain ./cmd/server
 
 See [SETUP.md](SETUP.md) for detailed configuration for each AI coder.
 
-## MCP Tools (27 Tools)
+## MCP Tools (30 Tools)
 
 ### Project Intelligence
 
@@ -96,7 +96,7 @@ See [SETUP.md](SETUP.md) for detailed configuration for each AI coder.
 | Tool | Description |
 |------|-------------|
 | `semantic_search` | Search by concept |
-| `get_code_summary` | AI-powered code summary |
+| `get_code_summary` | Structured static-analysis code summary |
 | `analyze_code` | Full code analysis |
 | `detect_patterns` | Pattern detection |
 
@@ -112,7 +112,18 @@ See [SETUP.md](SETUP.md) for detailed configuration for each AI coder.
 | `get_diff` | Diff between commits |
 | `get_changed_files` | Files in a commit |
 
+### Cross-Project History
+
+| Tool | Description |
+|------|-------------|
+| `list_projects` | Recently indexed projects and session activity |
+| `search_projects` | Search project history |
+| `register_project` | Register a project with language and recent work |
+| `get_project_activity` | Session and recent-work summary for a project |
+
 ## Configuration
+
+Configuration is resolved in this order: built-in defaults, the file named by `CONFIG_PATH` (if set), then explicitly set environment variables.
 
 ### Environment Variables
 
@@ -135,7 +146,11 @@ export WORKERS=4
 
 ### Config File
 
-Create `config.yaml` in your project:
+Create `config.yaml` and point `CONFIG_PATH` at it:
+
+```bash
+export CONFIG_PATH="/path/to/config.yaml"
+```
 
 ```yaml
 project_path: ./my-project

@@ -249,7 +249,9 @@ func (d *PatternDetector) GetQualityIssues(matches []PatternMatch) []PatternMatc
 
 func isErrorNotHandledNearby(lines []string, index int) bool {
 	line := strings.TrimSpace(lines[index])
-	if !errorAssignmentRegex.MatchString(line) || strings.HasPrefix(line, "//") || strings.HasPrefix(line, "#") {
+	if !errorAssignmentRegex.MatchString(line) || strings.HasPrefix(line, "//") ||
+		strings.HasPrefix(line, "#") || strings.HasPrefix(line, "if ") ||
+		strings.Contains(line, "; err != nil") || strings.Contains(line, "; err == nil") {
 		return false
 	}
 	end := index + 6
@@ -301,7 +303,8 @@ func isBraceFunction(trimmed string) bool {
 		return false
 	}
 	if strings.HasPrefix(trimmed, "func ") || strings.HasPrefix(trimmed, "function ") ||
-		strings.HasPrefix(trimmed, "fn ") || strings.HasPrefix(trimmed, "async function ") {
+		strings.HasPrefix(trimmed, "fn ") || strings.HasPrefix(trimmed, "async function ") ||
+		strings.HasPrefix(trimmed, "export function ") || strings.HasPrefix(trimmed, "export async function ") {
 		return true
 	}
 	return (strings.HasPrefix(trimmed, "public ") || strings.HasPrefix(trimmed, "private ") ||

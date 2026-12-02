@@ -83,7 +83,11 @@ func handleSearch(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResu
 		scope = absolute
 	}
 
-	results := getIndexer().SearchScoped(query, scope, limit)
+	index := getIndexer()
+	if index.NodeCount() == 0 {
+		return mcp.NewToolResultText("No indexed files. Run index_project first."), nil
+	}
+	results := index.SearchScoped(query, scope, limit)
 	if len(results) == 0 {
 		return mcp.NewToolResultText(fmt.Sprintf("No results found for: %s", query)), nil
 	}
@@ -204,7 +208,7 @@ func handleCreateSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallT
 	if sessions == nil {
 		return mcp.NewToolResultError("Session manager not initialized"), nil
 	}
-	projectID := getStringArg(req.Params.Arguments, "project_id", "default")
+	projectID := getStringArg(req.Params.Arguments, "project_id", CurrentConfig().ProjectPath)
 	created, err := sessions.CreateSession(projectID)
 	if err != nil {
 		return mcp.NewToolResultError(fmt.Sprintf("Failed to create session: %v", err)), nil

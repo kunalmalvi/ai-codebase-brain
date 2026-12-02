@@ -13,12 +13,16 @@ func NewPythonParser() *PythonParser {
 	return &PythonParser{}
 }
 
+type pythonBlock struct {
+	kind   string
+	indent int
+}
+
 func (p *PythonParser) ParseFile(path string) (*ParseResult, error) {
 	content, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", path, err)
 	}
-
 	result := &ParseResult{
 		File:     path,
 		Language: "python",
@@ -27,141 +31,125 @@ func (p *PythonParser) ParseFile(path string) (*ParseResult, error) {
 		Symbols:  []Symbol{},
 	}
 
+	seenImports := make(map[string]bool)
+	seenExports := make(map[string]bool)
+	blocks := make([]pythonBlock, 0)
 	lines := strings.Split(string(content), "\n")
-	indentStack := []int{0}
-	inClass := false
-	inFunction := false
-
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		
-		// Skip empty lines and comments
-		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+	for index, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") || strings.HasPrefix(trimmed, "@") {
 			continue
 		}
-
-		// Detect indentation
-		indent := len(line) - len(strings.TrimLeft(line, " \t"))
-		
-		// Reset class/function when dedented
-		if len(indentStack) > 0 && indent <= indentStack[0] {
-			inClass = false
-			inFunction = false
-			if indent < indentStack[len(indentStack)-1] {
-				indentStack = indentStack[:len(indentStack)-1]
+		indent := len(rawLine) - len(strings.TrimLeft(rawLine, " \t"))
+		for len(blocks) > 0 && indent <= blocks[len(blocks)-1].indent {
+			blocks = blocks[:len(blocks)-1]
+		}
+		moduleLevel := len(blocks) == 0
+		inClass := false
+		for _, block := range blocks {
+			if block.kind == "class" {
+				inClass = true
+				break
 			}
 		}
+		lineNumber := index + 1
 
-		// Imports: import x, from x import y
-		if strings.HasPrefix(trimmed, "import ") {
-			module := strings.TrimPrefix(trimmed, "import ")
-			module = strings.Split(module, " as ")[0]
-			module = strings.Split(module, ",")[0]
-			module = strings.TrimSpace(module)
-			result.Imports = append(result.Imports, module)
+		addImport := func(imported string) {
+			imported = strings.TrimSpace(imported)
+			if imported != "" && !seenImports[imported] {
+				seenImports[imported] = true
+				result.Imports = append(result.Imports, imported)
+			}
 		}
-		
+		addExport := func(name string) {
+			if name == "" || strings.HasPrefix(name, "_") || seenExports[name] {
+				return
+			}
+			seenExports[name] = true
+			result.Exports = append(result.Exports, name)
+		}
+		addSymbol := func(name, symbolType string) {
+			if name == "" {
+				return
+			}
+			result.Symbols = append(result.Symbols, Symbol{
+				Name: name,
+				Type: symbolType,
+				Location: Location{
+					File: path,
+					Line: lineNumber,
+				},
+			})
+		}
+
+		if strings.HasPrefix(trimmed, "import ") {
+			for _, imported := range strings.Split(strings.TrimPrefix(trimmed, "import "), ",") {
+				imported = strings.TrimSpace(strings.SplitN(imported, " as ", 2)[0])
+				addImport(imported)
+			}
+		}
 		if strings.HasPrefix(trimmed, "from ") {
 			parts := strings.SplitN(trimmed, " import ", 2)
 			if len(parts) == 2 {
-				module := strings.TrimPrefix(parts[0], "from ")
-				module = strings.TrimSpace(module)
-				if module != "" {
-					result.Imports = append(result.Imports, module)
+				module := strings.TrimSpace(strings.TrimPrefix(parts[0], "from "))
+				addImport(module)
+				if module != "" && strings.Trim(module, ".") == "" {
+					for _, imported := range strings.Split(parts[1], ",") {
+						name := strings.TrimSpace(strings.SplitN(imported, " as ", 2)[0])
+						if name != "" && name != "*" {
+							addImport(module + name)
+						}
+					}
 				}
 			}
 		}
 
-		// Class definitions
-		if strings.HasPrefix(trimmed, "class ") {
-			className := strings.TrimPrefix(trimmed, "class ")
-			if idx := strings.Index(className, "("); idx > 0 {
-				className = className[:idx]
+		switch {
+		case strings.HasPrefix(trimmed, "class "):
+			name := strings.TrimPrefix(trimmed, "class ")
+			if index := strings.IndexAny(name, "(: "); index >= 0 {
+				name = name[:index]
 			}
-			if idx := strings.Index(className, ":"); idx > 0 {
-				className = className[:idx]
+			name = strings.TrimSpace(name)
+			addSymbol(name, "class")
+			if moduleLevel {
+				addExport(name)
 			}
-			className = strings.TrimSpace(className)
-			
-			result.Exports = append(result.Exports, className)
-			result.Symbols = append(result.Symbols, Symbol{
-				Name: className,
-				Type: "class",
-				Location: Location{
-					File: path,
-					Line: i + 1,
-				},
-			})
-			inClass = true
-			indentStack = []int{indent}
-		}
-
-		// Function/Method definitions
-		if strings.HasPrefix(trimmed, "def ") {
-			funcName := strings.TrimPrefix(trimmed, "def ")
-			if idx := strings.Index(funcName, "("); idx > 0 {
-				funcName = funcName[:idx]
+			blocks = append(blocks, pythonBlock{kind: "class", indent: indent})
+		case strings.HasPrefix(trimmed, "def ") || strings.HasPrefix(trimmed, "async def "):
+			isAsync := strings.HasPrefix(trimmed, "async def ")
+			name := strings.TrimPrefix(trimmed, "def ")
+			if isAsync {
+				name = strings.TrimPrefix(trimmed, "async def ")
 			}
-			funcName = strings.TrimSpace(funcName)
-			
-			// Only export top-level functions (not methods)
-			if !inClass {
-				result.Exports = append(result.Exports, funcName)
+			if index := strings.Index(name, "("); index >= 0 {
+				name = name[:index]
 			}
-			result.Symbols = append(result.Symbols, Symbol{
-				Name: funcName,
-				Type: "function",
-				Location: Location{
-					File: path,
-					Line: i + 1,
-				},
-			})
-			inFunction = true
-			indentStack = append(indentStack, indent)
-		}
-
-		// Async functions
-		if strings.HasPrefix(trimmed, "async def ") {
-			funcName := strings.TrimPrefix(trimmed, "async def ")
-			if idx := strings.Index(funcName, "("); idx > 0 {
-				funcName = funcName[:idx]
+			name = strings.TrimSpace(name)
+			symbolType := "function"
+			if inClass {
+				symbolType = "method"
 			}
-			funcName = strings.TrimSpace(funcName)
-			
-			if !inClass {
-				result.Exports = append(result.Exports, funcName)
+			if isAsync {
+				symbolType = "async_" + symbolType
 			}
-			result.Symbols = append(result.Symbols, Symbol{
-				Name: funcName,
-				Type: "async_function",
-				Location: Location{
-					File: path,
-					Line: i + 1,
-				},
-			})
-			inFunction = true
-			indentStack = append(indentStack, indent)
-		}
-
-		// Global variables (const assignments at module level)
-		if !inClass && !inFunction {
-			if strings.HasPrefix(trimmed, "_") && strings.Contains(trimmed, "=") {
-				// Private global
-			} else if (strings.HasPrefix(trimmed, "CONST") || 
-			           strings.HasPrefix(trimmed, "URL") ||
-			           strings.HasPrefix(trimmed, "DEFAULT") ||
-			           strings.HasPrefix(trimmed, "MAX") ||
-			           strings.HasPrefix(trimmed, "MIN")) && 
-			          strings.Contains(trimmed, "=") {
-				// Constants
-				varName := strings.Split(trimmed, "=")[0]
-				varName = strings.TrimSpace(varName)
-				result.Exports = append(result.Exports, varName)
+			addSymbol(name, symbolType)
+			if moduleLevel {
+				addExport(name)
+			}
+			blocks = append(blocks, pythonBlock{kind: "function", indent: indent})
+		default:
+			if moduleLevel && strings.Contains(trimmed, "=") {
+				name := strings.TrimSpace(strings.SplitN(trimmed, "=", 2)[0])
+				if isPythonConstant(name) {
+					addExport(name)
+					addSymbol(name, "constant")
+				}
 			}
 		}
 	}
 
-	result.Dependencies = result.Imports
+	result.Dependencies = append([]string(nil), result.Imports...)
 	return result, nil
 }
 
@@ -169,20 +157,28 @@ func (p *PythonParser) SupportedExtensions() []string {
 	return []string{".py"}
 }
 
+func isPythonConstant(name string) bool {
+	if name == "" || strings.HasPrefix(name, "_") {
+		return false
+	}
+	for _, r := range name {
+		if (r < 'A' || r > 'Z') && (r < '0' || r > '9') && r != '_' {
+			return false
+		}
+	}
+	return true
+}
+
 func FindPythonProjectRoot(path string) (string, error) {
-	// Check for pyproject.toml, setup.py, requirements.txt
 	for _, name := range []string{"pyproject.toml", "setup.py", "requirements.txt", "Pipfile"} {
 		fullPath := filepath.Join(path, name)
 		if _, err := os.Stat(fullPath); err == nil {
 			return path, nil
 		}
 	}
-	
-	// Check parent directories
 	parent := filepath.Dir(path)
 	if parent != path {
 		return FindPythonProjectRoot(parent)
 	}
-	
 	return "", fmt.Errorf("no Python project root found")
 }

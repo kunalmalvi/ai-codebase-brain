@@ -164,7 +164,7 @@ func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 
 	// Smart search tools
 	analyzeCodeTool := mcp.NewTool("analyze_code",
-		mcp.WithDescription("Analyze code for patterns, issues, and get AI-powered insights"),
+		mcp.WithDescription("Analyze code for patterns, issues, complexity, and refactoring opportunities"),
 		mcp.WithString("file_path",
 			mcp.Required(),
 			mcp.Description("Path to the file to analyze"),
@@ -189,7 +189,7 @@ func RegisterTools(s *server.MCPServer, cfg *config.Config) error {
 	)
 
 	getCodeSummaryTool := mcp.NewTool("get_code_summary",
-		mcp.WithDescription("Get an AI-powered summary of a code file"),
+		mcp.WithDescription("Get a structured static-analysis summary of a code file"),
 		mcp.WithString("file_path",
 			mcp.Required(),
 			mcp.Description("Path to the file to summarize"),

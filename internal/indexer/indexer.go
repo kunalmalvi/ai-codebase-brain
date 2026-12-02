@@ -503,6 +503,12 @@ func (i *Indexer) GetRelated(filePath string, depth int) []RelatedResult {
 	return results
 }
 
+func (i *Indexer) NodeCount() int {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.projGraph.NodeCount()
+}
+
 func (i *Indexer) GetGraphOverview(limit int) []*graph.Node {
 	if limit <= 0 {
 		return []*graph.Node{}
@@ -1165,7 +1171,14 @@ func (r *importResolver) resolveOne(from, language, imported string) []string {
 		switch {
 		case strings.HasPrefix(imported, "crate::"):
 			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "crate::"), "::", "/")
-			return append(r.candidates(path.Join("src", remainder)), r.candidates(path.Join("src", remainder, "mod"))...)
+			parts := strings.Split(remainder, "/")
+			candidates := make([]string, 0)
+			for length := len(parts); length > 0; length-- {
+				base := path.Join("src", strings.Join(parts[:length], "/"))
+				candidates = append(candidates, r.candidates(base)...)
+				candidates = append(candidates, r.candidates(path.Join(base, "mod"))...)
+			}
+			return candidates
 		case strings.HasPrefix(imported, "self::"):
 			remainder := strings.ReplaceAll(strings.TrimPrefix(imported, "self::"), "::", "/")
 			return r.candidates(path.Join(path.Dir(from), remainder))
