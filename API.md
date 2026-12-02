@@ -1,6 +1,6 @@
 # Codebase Brain - API Reference
 
-Complete reference for all 27 MCP tools.
+Complete reference for all 30 MCP tools.
 
 ---
 
@@ -215,7 +215,7 @@ Estimated tokens: 12 (characters: 45)
 
 ### optimize_context
 
-Optimize context by deduplicating and compressing.
+Compress text and enforce a strict token budget.
 
 **Parameters:**
 | Name | Type | Required | Description |
@@ -320,7 +320,7 @@ Found related concepts:
 
 ### get_code_summary
 
-Get an AI-powered summary of a code file.
+Get a structured static-analysis summary of a code file.
 
 **Parameters:**
 | Name | Type | Required | Description |
@@ -509,6 +509,48 @@ Get files changed in a commit.
 ```
 get_changed_files(commit_hash="abc123...")
 ```
+
+---
+
+## Cross-Project History Tools
+
+### list_projects
+
+List recently indexed projects and their session activity.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `limit` | number | No | Max projects (default: 10) |
+
+### search_projects
+
+Search registered projects by name, path, language, or recent work.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `query` | string | Yes | Search query |
+
+### register_project
+
+Register a project in the persistent cross-project index.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `path` | string | No | Project path (defaults to configured project) |
+| `language` | string | No | Primary language (detected when omitted) |
+| `last_work` | string | No | Short description of recent work |
+
+### get_project_activity
+
+Get session activity and recent work for a registered project.
+
+**Parameters:**
+| Name | Type | Required | Description |
+|------|------|----------|-------------|
+| `path` | string | No | Project path (defaults to configured project) |
 
 ---
 

@@ -7,11 +7,11 @@ import (
 )
 
 type Project struct {
-	Path        string   `json:"path"`
-	Name        string   `json:"name"`
-	Type        string   `json:"type"`
-	Language    string   `json:"language"`
-	Modules     []string `json:"modules"`
+	Path     string   `json:"path"`
+	Name     string   `json:"name"`
+	Type     string   `json:"type"`
+	Language string   `json:"language"`
+	Modules  []string `json:"modules"`
 }
 
 type MonorepoDetector struct{}
@@ -25,16 +25,16 @@ func (d *MonorepoDetector) Detect(root string) ([]Project, error) {
 
 	// Check for common monorepo indicators
 	indicators := []string{
-		"package.json",           // Node.js/npm workspaces
-		"go.mod",                 // Go modules
-		"Cargo.toml",             // Rust
-		"pyproject.toml",         // Python
-		"Pipfile",                // Python Pipenv
-		"workspace.toml",         // Turborepo
-		"lerna.json",             // Lerna
-		"nx.json",                // Nx
-		"rush.json",              // Rush
-		"pnpm-workspace.yaml",    // pnpm workspaces
+		"package.json",        // Node.js/npm workspaces
+		"go.mod",              // Go modules
+		"Cargo.toml",          // Rust
+		"pyproject.toml",      // Python
+		"Pipfile",             // Python Pipenv
+		"workspace.toml",      // Turborepo
+		"lerna.json",          // Lerna
+		"nx.json",             // Nx
+		"rush.json",           // Rush
+		"pnpm-workspace.yaml", // pnpm workspaces
 	}
 
 	// First check if root itself is a project
@@ -52,13 +52,12 @@ func (d *MonorepoDetector) Detect(root string) ([]Project, error) {
 		if info.IsDir() {
 			dirName := info.Name()
 			if strings.HasPrefix(dirName, ".") ||
-			   dirName == "node_modules" ||
-			   dirName == "vendor" ||
-			   dirName == "target" ||
-			   dirName == "dist" ||
-			   dirName == "build" ||
-			   dirName == ".git" {
-				if dirName != root {
+				dirName == "node_modules" ||
+				dirName == "vendor" ||
+				dirName == "target" ||
+				dirName == "dist" ||
+				dirName == "build" {
+				if path != root {
 					return filepath.SkipDir
 				}
 			}
@@ -69,7 +68,7 @@ func (d *MonorepoDetector) Detect(root string) ([]Project, error) {
 		for _, indicator := range indicators {
 			if info.Name() == indicator {
 				projectDir := filepath.Dir(path)
-				
+
 				// Don't add if it's the root (already added)
 				if projectDir != root && projectDir != filepath.Dir(root) {
 					if proj := d.detectProject(projectDir, indicators); proj != nil {
@@ -106,22 +105,22 @@ func (d *MonorepoDetector) detectProject(path string, indicators []string) *Proj
 			case "package.json", "pnpm-workspace.yaml", "lerna.json", "nx.json", "rush.json", "workspace.toml":
 				projectType = "javascript"
 				language = "JavaScript/TypeScript"
-				
+
 				// Try to find workspaces
 				if indicator == "package.json" {
 					if pkgs := d.findWorkspaces(path); len(pkgs) > 0 {
 						modules = pkgs
 					}
 				}
-				
+
 			case "go.mod":
 				projectType = "go"
 				language = "Go"
-				
+
 			case "Cargo.toml":
 				projectType = "rust"
 				language = "Rust"
-				
+
 			case "pyproject.toml", "Pipfile":
 				projectType = "python"
 				language = "Python"
@@ -135,7 +134,7 @@ func (d *MonorepoDetector) detectProject(path string, indicators []string) *Proj
 	}
 
 	name := filepath.Base(path)
-	
+
 	return &Project{
 		Path:     path,
 		Name:     name,
@@ -169,27 +168,28 @@ func (d *MonorepoDetector) findWorkspaces(root string) []string {
 }
 
 func DetectMonorepoType(root string) string {
-	indicators := map[string]string{
-		"package.json":         "npm/yarn/pnpm workspaces",
-		"pnpm-workspace.yaml":  "pnpm workspaces",
-		"lerna.json":          "Lerna",
-		"nx.json":             "Nx",
-		"rush.json":           "Rush",
-		"workspace.toml":      "Turborepo",
-		"go.mod":              "Go modules",
-		"Cargo.toml":          "Rust workspace",
-		"pyproject.toml":      "Python (poetry/pip-tools)",
-		"BUILD":               "Bazel",
-		"WORKSPACE":           "Bazel",
+	indicators := []struct {
+		file         string
+		monorepoType string
+	}{
+		{"pnpm-workspace.yaml", "pnpm workspaces"},
+		{"lerna.json", "Lerna"},
+		{"nx.json", "Nx"},
+		{"rush.json", "Rush"},
+		{"workspace.toml", "Turborepo"},
+		{"package.json", "npm/yarn/pnpm workspaces"},
+		{"go.mod", "Go modules"},
+		{"Cargo.toml", "Rust workspace"},
+		{"pyproject.toml", "Python (poetry/pip-tools)"},
+		{"WORKSPACE", "Bazel"},
+		{"BUILD", "Bazel"},
 	}
-
-	for indicator, monorepoType := range indicators {
-		path := filepath.Join(root, indicator)
+	for _, indicator := range indicators {
+		path := filepath.Join(root, indicator.file)
 		if _, err := os.Stat(path); err == nil {
-			return monorepoType
+			return indicator.monorepoType
 		}
 	}
-
 	return ""
 }
 

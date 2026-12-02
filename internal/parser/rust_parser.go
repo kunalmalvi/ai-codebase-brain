@@ -15,13 +15,13 @@ func NewRustParser() *RustParser {
 }
 
 var (
-	rustImportRegex  = regexp.MustCompile(`^use\s+([a-zA-Z0-9_:]+)`)
-	rustModRegex     = regexp.MustCompile(`^mod\s+([a-zA-Z0-9_]+)`)
-	rustPubRegex     = regexp.MustCompile(`pub\s+(?:struct|enum|trait|fn|const|mod)\s+(\w+)`)
-	rustStructRegex  = regexp.MustCompile(`^struct\s+(\w+)`)
-	rustEnumRegex    = regexp.MustCompile(`^enum\s+(\w+)`)
-	rustTraitRegex   = regexp.MustCompile(`^trait\s+(\w+)`)
-	rustFnRegex      = regexp.MustCompile(`^fn\s+(\w+)`)
+	rustUseRegex    = regexp.MustCompile(`^use\s+([^;]+);`)
+	rustModRegex    = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)`)
+	rustStructRegex = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?struct\s+(\w+)`)
+	rustEnumRegex   = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?enum\s+(\w+)`)
+	rustTraitRegex  = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?trait\s+(\w+)`)
+	rustFnRegex     = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+(\w+)`)
+	rustConstRegex  = regexp.MustCompile(`^(pub(?:\([^)]*\))?\s+)?(?:const|static)\s+(\w+)`)
 )
 
 func (p *RustParser) ParseFile(path string) (*ParseResult, error) {
@@ -29,7 +29,6 @@ func (p *RustParser) ParseFile(path string) (*ParseResult, error) {
 	if err != nil {
 		return nil, fmt.Errorf("failed to read %s: %w", path, err)
 	}
-
 	result := &ParseResult{
 		File:     path,
 		Language: "rust",
@@ -37,91 +36,77 @@ func (p *RustParser) ParseFile(path string) (*ParseResult, error) {
 		Exports:  []string{},
 		Symbols:  []Symbol{},
 	}
-
-	lines := strings.Split(string(content), "\n")
-
-	for i, line := range lines {
-		trimmed := strings.TrimSpace(line)
-		
-		// Skip comments and attributes
-		if strings.HasPrefix(trimmed, "//") || 
-		   strings.HasPrefix(trimmed, "#[") ||
-		   trimmed == "" {
-			continue
+	seenExports := make(map[string]bool)
+	addExport := func(name string) {
+		if name != "" && !seenExports[name] {
+			seenExports[name] = true
+			result.Exports = append(result.Exports, name)
 		}
-
-		// Use statements (imports)
-		if matches := rustImportRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
-			imp := matches[1]
-			// Remove trailing ::* or ::{...}
-			if strings.HasSuffix(imp, "::*") {
-				imp = strings.TrimSuffix(imp, "::*")
-			}
-			result.Imports = append(result.Imports, imp)
+	}
+	addSymbol := func(name, symbolType string, line int) {
+		if name == "" {
+			return
 		}
-
-		// Module declarations
-		if matches := rustModRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
-			result.Imports = append(result.Imports, "mod:"+matches[1])
-		}
-
-		// Structs
-		if matches := rustStructRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
-			result.Exports = append(result.Exports, matches[1])
-			result.Symbols = append(result.Symbols, Symbol{
-				Name: matches[1],
-				Type: "struct",
-				Location: Location{
-					File: path,
-					Line: i + 1,
-				},
-			})
-		}
-
-		// Enums
-		if matches := rustEnumRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
-			result.Exports = append(result.Exports, matches[1])
-			result.Symbols = append(result.Symbols, Symbol{
-				Name: matches[1],
-				Type: "enum",
-				Location: Location{
-					File: path,
-					Line: i + 1,
-				},
-			})
-		}
-
-		// Traits
-		if matches := rustTraitRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
-			result.Exports = append(result.Exports, matches[1])
-			result.Symbols = append(result.Symbols, Symbol{
-				Name: matches[1],
-				Type: "trait",
-				Location: Location{
-					File: path,
-					Line: i + 1,
-				},
-			})
-		}
-
-		// Functions
-		if matches := rustFnRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
-			result.Exports = append(result.Exports, matches[1])
-			result.Symbols = append(result.Symbols, Symbol{
-				Name: matches[1],
-				Type: "function",
-				Location: Location{
-					File: path,
-					Line: i + 1,
-				},
-			})
-		}
-
-		// Impl blocks - just detect them
-		_ = strings.HasPrefix(trimmed, "impl")
+		result.Symbols = append(result.Symbols, Symbol{
+			Name: name,
+			Type: symbolType,
+			Location: Location{
+				File: path,
+				Line: line,
+			},
+		})
 	}
 
-	result.Dependencies = result.Imports
+	lines := strings.Split(string(content), "\n")
+	for index, rawLine := range lines {
+		trimmed := strings.TrimSpace(rawLine)
+		if trimmed == "" || strings.HasPrefix(trimmed, "//") || strings.HasPrefix(trimmed, "#[") {
+			continue
+		}
+		lineNumber := index + 1
+
+		if matches := rustUseRegex.FindStringSubmatch(trimmed); len(matches) > 1 {
+			result.Imports = append(result.Imports, strings.TrimSpace(matches[1]))
+		}
+		if matches := rustModRegex.FindStringSubmatch(trimmed); len(matches) > 2 {
+			result.Imports = append(result.Imports, "mod:"+matches[2])
+			if matches[1] != "" {
+				addExport(matches[2])
+			}
+		}
+		if matches := rustStructRegex.FindStringSubmatch(trimmed); len(matches) > 2 {
+			addSymbol(matches[2], "struct", lineNumber)
+			if matches[1] != "" {
+				addExport(matches[2])
+			}
+		}
+		if matches := rustEnumRegex.FindStringSubmatch(trimmed); len(matches) > 2 {
+			addSymbol(matches[2], "enum", lineNumber)
+			if matches[1] != "" {
+				addExport(matches[2])
+			}
+		}
+		if matches := rustTraitRegex.FindStringSubmatch(trimmed); len(matches) > 2 {
+			addSymbol(matches[2], "trait", lineNumber)
+			if matches[1] != "" {
+				addExport(matches[2])
+			}
+		}
+		if matches := rustFnRegex.FindStringSubmatch(trimmed); len(matches) > 2 {
+			addSymbol(matches[2], "function", lineNumber)
+			if matches[1] != "" {
+				addExport(matches[2])
+			}
+		}
+		if matches := rustConstRegex.FindStringSubmatch(trimmed); len(matches) > 2 {
+			addSymbol(matches[2], "constant", lineNumber)
+			if matches[1] != "" {
+				addExport(matches[2])
+			}
+		}
+	}
+
+	result.Dependencies = append([]string(nil), result.Imports...)
 	return result, nil
 }
 
@@ -130,27 +115,17 @@ func (p *RustParser) SupportedExtensions() []string {
 }
 
 func FindRustProjectRoot(path string) (string, error) {
-	// Check for Cargo.toml
 	cargoPath := filepath.Join(path, "Cargo.toml")
 	if _, err := os.Stat(cargoPath); err == nil {
 		return path, nil
 	}
-	
-	// Check parent directories
 	parent := filepath.Dir(path)
 	if parent != path {
 		return FindRustProjectRoot(parent)
 	}
-	
 	return "", fmt.Errorf("no Rust project root found (no Cargo.toml)")
 }
 
-// Alternative: Use Go's AST parser for more accurate Rust parsing
-// This requires the rust AST parser library
-
 func ParseRustWithAST(path string) (*ParseResult, error) {
-	// This is a placeholder - full AST parsing would require
-	// a proper Rust parser library like rust-ast or tree-sitter
-	// For now, we use regex-based parsing above
 	return nil, fmt.Errorf("AST parsing not implemented, using regex")
 }

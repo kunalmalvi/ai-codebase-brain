@@ -21,7 +21,7 @@ Codebase Brain is built using:
 │  └─────────┘    └─────────────────────┘  │
 │                                             │
 │  ┌─────────────────────────────────────┐   │
-│  │         Tools (27)                   │   │
+│  │         Tools (30)                   │   │
 │  │  ┌─────┐ ┌──────┐ ┌───────┐ ┌────┐ │   │
 │  │  │Graph│ │Search│ │Session│ │Git │ │   │
 │  │  └─────┘ └──────┘ └───────┘ └────┘ │   │
@@ -61,8 +61,9 @@ type Config struct {
 ### 2. Graph (`internal/graph/`)
 
 Represents the codebase as a directed graph:
-- **Nodes**: Files, functions, types
-- **Edges**: Imports, exports, references
+- **File nodes**: source path, language, imports, exports, symbols, and indexed content
+- **Edges**: resolved local imports between files
+- **Snapshots**: deterministic, compressed persistence with atomic replacement
 
 ```go
 type Graph struct {
@@ -136,11 +137,11 @@ Git integration:
 User → index_project → Indexer → Parser → Graph → Storage
 ```
 
-1. `index_project` called
-2. `Indexer` discovers files
-3. `Parser` extracts structure
-4. `Graph` updated
-5. Stored in BadgerDB
+1. `index_project` called (defaults to `PROJECT_PATH`)
+2. `Indexer` discovers supported files and fingerprints content
+3. Language parsers extract imports, exports, and symbols
+4. Local imports are resolved to file-to-file graph edges
+5. A complete graph snapshot atomically replaces the previous persisted snapshot
 
 ### Search Flow
 
@@ -149,8 +150,8 @@ User → search_codebase → Indexer.Search → Results
 ```
 
 1. Query received
-2. `Indexer.Search()` searches
-3. Results returned
+2. `Indexer.SearchScoped()` filters by scope and ranks path, symbol, and content matches
+3. Deterministic results include file paths, line numbers, and snippets
 
 ### Session Flow
 
@@ -159,8 +160,9 @@ User → create_session → SessionManager → Storage
 ```
 
 1. `create_session` called
-2. Session ID generated
-3. Session saved to disk
+2. Collision-resistant session ID generated
+3. Session atomically saved to disk before being exposed
+4. New messages are persisted before the in-memory session is updated
 
 ---
 
@@ -251,11 +253,14 @@ go test -cover ./...
 
 | Variable | Default | Description |
 |----------|---------|-------------|
+| `CONFIG_PATH` | unset | YAML config file, loaded before environment overrides |
 | `PROJECT_PATH` | `.` | Project to index |
-| `PORT` | `8080` | Server port |
-| `WATCH` | `false` | Enable file watching |
+| `PORT` | `8080` | Reserved for transports that use a port (stdio does not) |
+| `WATCH` | `false` | Enable recursive file watching |
 | `VERBOSE` | `false` | Debug logging |
-| `WORKERS` | `4` | Parallel workers |
+| `WORKERS` | `4` | Parallel parser workers (1-64) |
+
+Resolution order: defaults → `CONFIG_PATH` file → environment variables.
 
 ---
 
