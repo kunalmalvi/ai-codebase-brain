@@ -389,13 +389,13 @@ func handleGetTaskContext(_ context.Context, req mcp.CallToolRequest) (*mcp.Call
 	}
 	budget := boundedInt(getIntArg(args, "max_tokens", contextpack.DefaultBudget), contextpack.DefaultBudget, 500, contextpack.MaxBudget)
 	maxFiles := boundedInt(getIntArg(args, "max_files", contextpack.DefaultMaxFiles), contextpack.DefaultMaxFiles, 1, 50)
-	semantic, _, _, _ := getSmartSearch()
+	// No concept expansion here: a task description already carries enough
+	// specific words, and expanding "session" into auth terms adds noise.
 	result, err := contextpack.Build(index, contextpack.Request{
-		Task:       task,
-		Anchor:     anchor,
-		Budget:     budget,
-		MaxFiles:   maxFiles,
-		ExtraTerms: conceptTerms(semantic, task),
+		Task:     task,
+		Anchor:   anchor,
+		Budget:   budget,
+		MaxFiles: maxFiles,
 	})
 	if err != nil {
 		return errorResult("%v", err), nil

@@ -70,7 +70,14 @@ func (r *importResolver) resolveOne(from, language, imported string) []string {
 	case "go":
 		if r.modulePath != "" && (imported == r.modulePath || strings.HasPrefix(imported, r.modulePath+"/")) {
 			dir := strings.TrimPrefix(strings.TrimPrefix(imported, r.modulePath), "/")
-			return r.filesInDir(dir, ".go")
+			// Importers never see another package's _test.go files.
+			files := make([]string, 0)
+			for _, file := range r.filesInDir(dir, ".go") {
+				if !strings.HasSuffix(file, "_test.go") {
+					files = append(files, file)
+				}
+			}
+			return files
 		}
 	case "js", "ts":
 		if strings.HasPrefix(imported, ".") {

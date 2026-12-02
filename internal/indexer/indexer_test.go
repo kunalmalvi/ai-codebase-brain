@@ -153,6 +153,13 @@ func TestRelatedFilesInBothDirections(t *testing.T) {
 	if len(users) != 1 || users[0].FilePath != "main.go" || users[0].Type != "dependent" {
 		t.Fatalf("lib/util.go dependents: %+v", users)
 	}
+	writeFile(t, idx.Root(), "lib/util_test.go", "package lib\n\nimport \"testing\"\n\nfunc TestAdd(t *testing.T) {}\n")
+	if _, err := idx.Index(""); err != nil {
+		t.Fatal(err)
+	}
+	if deps := idx.GetRelated("main.go", 1, "dependencies"); len(deps) != 1 || deps[0].FilePath != "lib/util.go" {
+		t.Fatalf("a package import must not resolve to _test.go files: %+v", deps)
+	}
 	tsDeps := idx.GetRelated("web/auth.ts", 1, "both")
 	if len(tsDeps) != 1 || tsDeps[0].FilePath != "web/crypto.ts" {
 		t.Fatalf("relative TS import not resolved: %+v", tsDeps)

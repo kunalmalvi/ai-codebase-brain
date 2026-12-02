@@ -1,573 +1,414 @@
-# Codebase Brain - API Reference
+# API Reference
 
-Complete reference for all 30 MCP tools.
+AI Codebase Brain exposes 31 MCP tools. This page lists every parameter, its default, and what the tool returns.
+
+Conventions:
+
+- **Paths** may be absolute or relative to the project root. A path that resolves outside the project (including through a symlink) is rejected.
+- **Numbers** are clamped to the stated range. Passing `0` means "use the default".
+- **Errors** are returned as normal tool results with `isError: true` and a plain-language message, for example `Invalid file path: path must stay within the project: ../x`. The server does not fail the JSON-RPC call for user errors, and a panic inside a handler becomes an error result.
+- **Freshness**: every tool that reads the index first rescans changed files if the index is older than the refresh interval (default 2 seconds). You do not need to call `index_project` first.
+- **Output size**: responses are capped at about 100,000 characters (diffs at 60,000) with a note saying what was cut.
+
+## Contents
+
+- [Code search and structure](#code-search-and-structure): `get_task_context`, `search_codebase`, `semantic_search`, `get_related_files`, `get_file_context`, `get_project_graph`, `index_project`
+- [Analysis](#analysis): `analyze_code`, `get_code_summary`, `detect_patterns`
+- [Git](#git): `get_git_info`, `get_commits`, `get_file_history`, `search_commits`, `get_contributors`, `get_diff`, `get_changed_files`
+- [Sessions](#sessions): `create_session`, `add_message`, `get_conversation_history`, `get_session`, `list_sessions`
+- [Cross-project history](#cross-project-history): `list_projects`, `search_projects`, `register_project`, `get_project_activity`
+- [Tokens](#tokens): `estimate_tokens`, `optimize_context`, `get_token_stats`
+- [Monorepos](#monorepos): `detect_monorepo`, `get_project_info`
 
 ---
 
-## Project Intelligence Tools
+## Code search and structure
+
+### get_task_context
+
+Finds the code most relevant to a task and returns it packed into a token budget. This is the recommended first call for a new task.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `task` | string | one of `task` or `file_path` | | What you are trying to do |
+| `file_path` | string | one of `task` or `file_path` | | Anchor file. It is included first, and the files it imports or that import it are boosted |
+| `max_tokens` | number | no | 8000 | Budget for the returned code (500 to 100,000) |
+| `max_files` | number | no | 12 | Maximum files to include (1 to 50) |
+
+How files are packed, in ranked order:
+
+1. **full**: the whole file, while it fits in the remaining budget.
+2. **excerpt**: windows of about 25 lines around the matching lines, for files too large to include whole. One file's excerpts use at most 40% of the budget.
+3. **outline**: the file's symbols with line numbers, when an excerpt does not fit.
+
+Response (abridged):
+
+````
+# Context for: add a max session count
+
+~2967 of 3000 tokens used: 1 full, 1 excerpts, 0 outlines; 14 more candidates omitted.
+
+1. internal/session/session.go (full, ~1840 tokens) - matches max, session
+2. internal/mcp/handlers.go (excerpt, ~1077 tokens) - matches max, session, count
+
+Also relevant (not included): internal/indexer/indexer.go, ...
+
+## internal/session/session.go
+
+```go
+package session
+...
+```
+````
 
 ### search_codebase
 
-Search the codebase for files matching a pattern or content.
+Ranked search over file paths, symbol definitions, and file contents.
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `query` | string | Yes | Search query (file pattern or content) |
-| `scope` | string | No | Directory scope to limit search |
-| `limit` | number | No | Max results (default: 10) |
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `query` | string | yes | | Words, an identifier, or a glob |
+| `scope` | string | no | whole project | Directory or file to search within |
+| `limit` | number | no | 10 | Maximum files (1 to 100) |
 
-**Example:**
+Query forms:
+
+- **Identifiers and words**: `handleSearch`, `session timeout`, `index_project`. Identifiers also match their parts (`handleIndexProject` matches "index" and "project").
+- **Globs**: `*.test.ts`, `internal/**/*.go`. A query containing `*`, `?`, or `[` and no spaces is treated as a path pattern.
+
+Each result shows the best matching definition (if any) and up to three matching lines in file order. Results scoring below 12% of the best result are dropped.
+
 ```
-search_codebase(query="handleError", limit=5)
+Found 3 results for "session persistence":
+
+1. internal/session/session.go (struct Session, line 25)
+   25: type Session struct {
+   34: type SessionManager struct {
+   44: func NewSessionManager(projectPath string) (*SessionManager, error) {
 ```
-
-**Response:**
-```
-Found 3 results for 'handleError':
-
-1. src/utils/errors.go
-   Error handling utilities
-2. src/api/middleware.go
-   API error middleware
-3. src/db/connection.go
-   Database error handling
-```
-
----
-
-### get_related_files
-
-Get files related to a given file based on imports and dependencies.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `file_path` | string | Yes | Path to the file |
-| `depth` | number | No | Dependency depth (default: 2) |
-
-**Example:**
-```
-get_related_files(file_path="src/main.go", depth=2)
-```
-
----
-
-### get_project_graph
-
-Get an overview of the project structure and dependencies.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `limit` | number | No | Max nodes (default: 100) |
-
-**Example:**
-```
-get_project_graph(limit=50)
-```
-
----
-
-### index_project
-
-Trigger a re-index of the project to update the codebase graph.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `path` | string | No | Project path (defaults to configured) |
-
-**Example:**
-```
-index_project()
-```
-
----
-
-### get_file_context
-
-Get relevant context for a specific file.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `file_path` | string | Yes | Path to the file |
-| `context_type` | string | No | Type: 'dependencies', 'all', 'imports', 'exports' |
-
-**Example:**
-```
-get_file_context(file_path="src/auth/login.go", context_type="all")
-```
-
----
-
-## Session Management Tools
-
-### create_session
-
-Create a new conversation session for this project.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `project_id` | string | No | Project identifier |
-
-**Example:**
-```
-create_session(project_id="my-project")
-```
-
-**Response:**
-```
-Created session: 1742345234-a1b2c3d4
-Project: my-project
-Created at: 2024-03-18 10:34:56
-```
-
----
-
-### get_session
-
-Get a session by ID.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `session_id` | string | Yes | Session ID |
-
-**Example:**
-```
-get_session(session_id="1742345234-a1b2c3d4")
-```
-
----
-
-### list_sessions
-
-List all sessions for this project.
-
-**Parameters:** None
-
-**Example:**
-```
-list_sessions()
-```
-
----
-
-### add_message
-
-Add a message to a session.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `session_id` | string | Yes | Session ID |
-| `role` | string | Yes | 'user' or 'assistant' |
-| `content` | string | Yes | Message content |
-
-**Example:**
-```
-add_message(session_id="1742345234-a1b2c3d4", role="user", content="I'm working on the login feature")
-```
-
----
-
-### get_conversation_history
-
-Get conversation history for a session.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `session_id` | string | Yes | Session ID |
-
-**Example:**
-```
-get_conversation_history(session_id="1742345234-a1b2c3d4")
-```
-
----
-
-## Token Optimization Tools
-
-### estimate_tokens
-
-Estimate token count for a given text.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `text` | string | Yes | Text to estimate |
-
-**Example:**
-```
-estimate_tokens(text="function main() { console.log('hello'); }")
-```
-
-**Response:**
-```
-Estimated tokens: 12 (characters: 45)
-```
-
----
-
-### optimize_context
-
-Compress text and enforce a strict token budget.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `text` | string | Yes | Text to optimize |
-| `max_tokens` | number | No | Max tokens (default: 32000) |
-
-**Example:**
-```
-optimize_context(text="...long code...", max_tokens=32000)
-```
-
----
-
-### get_token_stats
-
-Get token usage statistics for the project.
-
-**Parameters:** None
-
-**Example:**
-```
-get_token_stats()
-```
-
----
-
-## Monorepo Tools
-
-### detect_monorepo
-
-Detect if the project is a monorepo and list sub-projects.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `path` | string | No | Project path |
-
-**Example:**
-```
-detect_monorepo()
-```
-
-**Response:**
-```
-Monorepo detected with 3 projects:
-
-1. packages/ui (Type: npm workspace)
-   Path: packages/ui
-   Modules: 12
-2. packages/api
-3. packages/shared
-```
-
----
-
-### get_project_info
-
-Get information about a specific sub-project.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `path` | string | Yes | Path to sub-project |
-
-**Example:**
-```
-get_project_info(path="packages/ui")
-```
-
----
-
-## Smart Search Tools
 
 ### semantic_search
 
-Search code semantically by concept or feature.
+Concept search. The query is matched against built-in concepts (database, API, authentication, testing, configuration, error handling, async, CRUD, validation, logging, cache, message queue). The matching concepts' keywords are added as lower-weight search terms.
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `query` | string | Yes | Search concept (e.g., 'auth', 'database') |
-| `file_path` | string | No | Limit to specific file |
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `query` | string | yes | | A concept or a natural-language description |
+| `file_path` | string | no | whole project | Directory or file to search within (`scope` is accepted as an alias) |
+| `limit` | number | no | 10 | Maximum files (1 to 50) |
 
-**Example:**
 ```
-semantic_search(query="authentication")
+Semantic search for "how is the cache evicted" (concepts: cache):
+
+1. ristretto/cache.go (struct Cache, line 46)
+   ...
 ```
 
-**Response:**
-```
-Semantic search for: 'authentication'
+### get_related_files
 
-Found related concepts:
-  • authentication (category: security)
-    Related: authorization, security, jwt
-  • jwt (category: security)
-  • security (category: security)
+Files connected to a file through resolved local imports.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `file_path` | string | yes | | File to start from |
+| `depth` | number | no | 2 | Import hops to follow (1 to 8) |
+| `direction` | string | no | `both` | `both`, `dependencies` (files it imports), or `dependents` (files that import it) |
+
 ```
+Files related to internal/session/session.go (depth 2):
+
+Depends on:
+  - internal/datadir/datadir.go (distance 1)
+  - internal/logger/logger.go (distance 1)
+
+Used by:
+  - internal/mcp/handlers.go (distance 1)
+  - cmd/ai-codebase-brain/main.go (distance 2)
+```
+
+### get_file_context
+
+Structure of one file.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `file_path` | string | yes | | File to describe |
+| `context_type` | string | no | `all` | `all`, `imports`, `exports`, or `dependencies` |
+
+With `all`, the response contains language, line count, size and token estimate, imports, exports, local dependencies, files that use it, symbols with line numbers, and the three most recent commits that touched it (in a Git repository).
+
+### get_project_graph
+
+Overview of indexed files grouped by directory.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `limit` | number | no | 100 | Maximum files to list (1 to 2000) |
+| `scope` | string | no | whole project | Directory to restrict the overview to |
+
+Each file line shows language, symbol count, local imports, and how many files use it:
+
+```
+- internal/session/session.go [Go] 18 symbols, imports 2 local, used by 2
+```
+
+### index_project
+
+Forces a rescan and reports what changed. Normally unnecessary.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `path` | string | no | project root | Directory inside the project to rescan. Files outside it are left as they are |
+
+```
+Indexed /home/me/my-app in 16ms
+
+Files in index: 2518
+Added: 0 | Updated: 0 | Removed: 0 | Unchanged: 2518
+Skipped: 3 (binary, minified, or larger than 1024 KiB)
+```
+
+If the on-disk index is locked by another process, the response says the index lasts for this session only.
 
 ---
 
-### get_code_summary
+## Analysis
 
-Get a structured static-analysis summary of a code file.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `file_path` | string | Yes | Path to file |
-
-**Example:**
-```
-get_code_summary(file_path="src/auth/login.go")
-```
-
-**Response:**
-```
-src/auth/login.go
-
-Language: Go | Lines: 156 | Complexity: medium
-
-Purpose: Handle user authentication
-
-Features:
-  - 3 function(s): Login, Logout, ValidateToken
-  - HTTP handlers for /auth/login, /auth/logout
-  - JWT token generation
-
-Dependencies:
-  - github.com/golang-jwt/jwt/v5
-  - golang.org/x/crypto
-```
-
----
+These tools read the file from disk, so they also work on files that are not indexed (for example, unsupported languages).
 
 ### analyze_code
 
-Analyze code for patterns, issues, and insights.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `file_path` | string | yes | | File to analyze (up to 5 MiB) |
+| `include_patterns` | boolean | no | true | Include issue detection and refactoring hints |
+| `include_summary` | boolean | no | true | Include the summary |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `file_path` | string | Yes | Path to file |
-| `include_patterns` | boolean | No | Include pattern detection |
-| `include_summary` | boolean | No | Include code summary |
+Returns the summary from `get_code_summary`, the findings from `detect_patterns`, and refactoring hints (long parameter lists, unreachable code after `return`, high branch density, explicit `null` checks in languages that have `null`).
 
-**Example:**
-```
-analyze_code(file_path="src/main.go", include_patterns=true, include_summary=true)
-```
+### get_code_summary
 
----
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `file_path` | string | yes | | File to summarize |
+
+Returns language, line count, complexity (simple, moderate, complex), likely purpose, detected concepts (strongest first), features, and up to 40 top-level symbols.
 
 ### detect_patterns
 
-Detect code patterns and potential issues.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `file_path` | string | yes | | File to analyze |
+| `category` | string | no | `all` | `all`, `security`, `quality`, `style`, or `maintainability` |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `file_path` | string | Yes | Path to file |
-| `category` | string | No | Filter: 'security', 'quality', 'style', 'all' |
+Detects: hardcoded secrets, SQL built by string concatenation, TODO/FIXME markers, debug print statements, empty catch blocks, errors assigned but not checked nearby, files opened without a nearby `Close`, functions longer than 100 lines, lines longer than 200 characters, and magic numbers. Findings are heuristics.
 
-**Example:**
 ```
-detect_patterns(file_path="src/utils/auth.go", category="security")
+=== security (1) ===
+  [warning] line 8 HardcodedSecret: var apiKey = "sk-1234567890abcdefghijklmnop"
 ```
 
 ---
 
-## Git Integration Tools
+## Git
+
+Git tools run `git` in the project directory and need it on `PATH`. Outside a repository they return an error explaining why. Every command has a 30-second timeout, and references or paths that start with `-` are rejected.
 
 ### get_git_info
 
-Get information about the git repository.
-
-**Parameters:** None
-
-**Example:**
-```
-get_git_info()
-```
-
-**Response:**
-```
-Git Repository: /path/to/project
-
-Active branch: main
-
-Branches:
-  * main
-  feature/auth
-  bugfix/login
-
-Remotes: origin
-```
-
----
+No parameters. Returns the repository root, active branch, remotes, up to 50 branches, and uncommitted changes (`git status --short`).
 
 ### get_commits
 
-Get recent commits from the repository.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `limit` | number | no | 10 | Maximum commits (1 to 200) |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `limit` | number | No | Max commits (default: 10) |
-
-**Example:**
 ```
-get_commits(limit=5)
-```
+Recent 2 commits:
 
----
+5d8fa31 | Kiro Agent | 2026-12-02 19:41
+  ci: verify real build and refine semantic search
+```
 
 ### get_file_history
 
-Get commit history for a specific file.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `file_path` | string | yes | | File path |
+| `limit` | number | no | 10 | Maximum commits (1 to 200) |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `file_path` | string | Yes | Path to file |
-| `limit` | number | No | Max commits (default: 10) |
-
-**Example:**
-```
-get_file_history(file_path="src/main.go", limit=10)
-```
-
----
+Follows renames (`git log --follow`).
 
 ### search_commits
 
-Search commits by message text.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `query` | string | yes | | Text to find in commit messages |
+| `limit` | number | no | 10 | Maximum commits (1 to 200) |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `query` | string | Yes | Search query |
-| `limit` | number | No | Max commits (default: 10) |
-
-**Example:**
-```
-search_commits(query="auth", limit=5)
-```
-
----
+Searches all branches, case-insensitively.
 
 ### get_contributors
 
-Get contributor statistics.
-
-**Parameters:** None
-
-**Example:**
-```
-get_contributors()
-```
-
----
+No parameters. Returns commit counts per author name, highest first (up to 100 authors).
 
 ### get_diff
 
-Get diff between two commits or references.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `from` | string | no | parent of `to` | Base commit or ref |
+| `to` | string | no | `HEAD` | Target commit or ref, or `WORKTREE` (also `working`) for uncommitted changes |
+| `file_path` | string | no | | Limit the diff to one file or directory |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `from` | string | No | From commit/ref |
-| `to` | string | No | To commit/ref |
+| Call | Shows |
+|------|-------|
+| `get_diff()` | The last commit |
+| `get_diff(to: "WORKTREE")` | All uncommitted changes, staged and unstaged, against `HEAD` |
+| `get_diff(from: "main", to: "WORKTREE")` | Everything that differs from `main`, including uncommitted work |
+| `get_diff(from: "HEAD~5", to: "HEAD", file_path: "src/api")` | Recent changes under `src/api` |
 
-**Example:**
-```
-get_diff(from="HEAD~5", to="HEAD")
-```
-
----
+Output is capped at 60,000 characters; the note suggests narrowing with `file_path` or a smaller range.
 
 ### get_changed_files
 
-Get files changed in a commit.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `commit_hash` | string | yes | | Full or short hash, or a ref such as `HEAD~1` |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `commit_hash` | string | Yes | Commit hash |
-
-**Example:**
-```
-get_changed_files(commit_hash="abc123...")
-```
+Lists each file as `added`, `modified`, `deleted`, `renamed`, `copied`, or `type_changed`. A merge commit is compared with its first parent, so it lists what the merge brought in.
 
 ---
 
-## Cross-Project History Tools
+## Sessions
+
+Sessions are stored in `<project>/.ai-coder-context/sessions/`, one JSON file each, written atomically. A session exists on disk as soon as `create_session` returns, and each message is on disk before `add_message` returns.
+
+### create_session
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `project_id` | string | no | project path | Label stored with the session |
+
+```
+Created session: 1796241234-6f1c2a9b0d3e4f5a6b7c8d9e
+Project: /home/me/my-app
+Created at: 2026-12-02T19:30:00Z
+```
+
+### add_message
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `session_id` | string | yes | | Session ID |
+| `role` | string | yes | | `user` or `assistant` |
+| `content` | string | yes | | Message text, up to 256 KiB |
+
+### get_conversation_history
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `session_id` | string | yes | | Session ID |
+| `limit` | number | no | all | Return only the most recent N messages |
+
+### get_session
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `session_id` | string | yes | | Session ID |
+
+Returns the project, message count, created and updated times, and the latest message (first 300 characters).
+
+### list_sessions
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `limit` | number | no | 20 | Maximum sessions (1 to 500) |
+
+Most recently updated first, each with a one-line preview of its last message.
+
+---
+
+## Cross-project history
+
+History is shared by every server process on the machine. It is stored in `ai-codebase-brain/projects.json` under the user config directory (override with `HISTORY_DIR`). Writes take a cross-process lock and replace the file atomically. A project is recorded automatically when it is indexed or a session is created.
 
 ### list_projects
 
-List recently indexed projects and their session activity.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `limit` | number | no | 10 | Maximum projects (1 to 100) |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `limit` | number | No | Max projects (default: 10) |
+Most recently active first, with path, language, last index time and file count, session count, and the last-work note.
 
 ### search_projects
 
-Search registered projects by name, path, language, or recent work.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `query` | string | Yes | Search query |
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `query` | string | yes | | Text to find in names, paths, languages, or notes |
 
 ### register_project
 
-Register a project in the persistent cross-project index.
-
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `path` | string | No | Project path (defaults to configured project) |
-| `language` | string | No | Primary language (detected when omitted) |
-| `last_work` | string | No | Short description of recent work |
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `path` | string | no | project root | Project directory |
+| `language` | string | no | detected | Primary language |
+| `last_work` | string | no | | Note about recent work (up to 500 characters) |
 
 ### get_project_activity
 
-Get session activity and recent work for a registered project.
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `path` | string | no | project root | Project directory |
 
-**Parameters:**
-| Name | Type | Required | Description |
-|------|------|----------|-------------|
-| `path` | string | No | Project path (defaults to configured project) |
+Returns language, session count, last session and index times, the last-work note, and up to 10 recent sessions.
 
 ---
 
-## Error Responses
+## Tokens
 
-All tools return errors in this format:
+Token counts are estimates at about 4 characters per token. Real tokenizers vary by model.
 
-```json
-{
-  "error": "Error message description"
-}
+### estimate_tokens
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `text` | string | yes | | Text to measure |
+
+```
+Estimated tokens: 11 (characters: 41). Estimate uses ~4 characters per token.
 ```
 
-**Common errors:**
-| Error | Cause |
-|-------|-------|
-| `Session not found` | Invalid session ID |
-| `Git analyzer not initialized` | Project not a git repository |
-| `Indexer not initialized` | Run index_project first |
-| `Project may not be a git repository` | No .git directory |
+### optimize_context
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `text` | string | yes | | Text to shrink |
+| `max_tokens` | number | no | 32000 | Budget (1 to 200,000) |
+| `level` | string | no | `medium` | `low` trims trailing spaces and collapses blank lines; `medium` also drops decorative comment lines (`// =====`); `high` also drops ordinary comment lines |
+
+Shebangs and directives such as `//go:build` and `#[derive]` are always kept. If the result is still over budget it is cut, at a line boundary when one is near, and the response says it was truncated.
+
+### get_token_stats
+
+No parameters. Returns indexed file count, source size, total token estimate, files per language, the five largest files, the last full scan time, and whether the index is persisted on disk or held in memory.
+
+---
+
+## Monorepos
+
+### detect_monorepo
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `path` | string | no | project root | Directory to inspect |
+
+Finds directories containing `go.mod`, `package.json`, `Cargo.toml`, `pyproject.toml`, `Pipfile`, `lerna.json`, `nx.json`, `rush.json`, `pnpm-workspace.yaml`, or `workspace.toml`, and reports the workspace tool (pnpm, Lerna, Nx, Rush, Turborepo, npm/yarn workspaces, Go modules, Rust workspace, Python, or Bazel).
+
+### get_project_info
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `path` | string | yes | | Sub-project directory |
+
+Returns name, type, language, path, and workspace directories (`packages/*`, `apps/*`, `src/*`, `modules/*`).

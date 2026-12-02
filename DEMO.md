@@ -1,209 +1,177 @@
-# Codebase Brain - Demo & Examples
+# Examples
 
-Interactive examples showing what you can do with Codebase Brain.
+These examples show what an assistant sees when it calls the tools. The output is real, captured from the server running against this repository (search, structure, context) and against a larger Go codebase (performance figures). Long outputs are abridged with `...`.
 
----
+## Starting a task
 
-## Quick Demo
+> "I need to add a maximum number of sessions. Gather the relevant code."
 
-### Try These Commands
+The assistant calls `get_task_context` with `task: "add a max session count"` and `max_tokens: 3000`:
 
-After connecting to your AI coder, try:
+````
+# Context for: add a max session count
 
-```
-> Search for files containing "handleError"
-```
+~2967 of 3000 tokens used: 1 full, 1 excerpts, 0 outlines; 14 more candidates omitted.
 
-```
-> Show me the project structure
-```
+1. internal/session/session.go (full, ~1840 tokens) - matches max, session
+2. internal/mcp/handlers.go (excerpt, ~1077 tokens) - matches max, session, count
 
-```
-> Find files related to authentication
-```
+Also relevant (not included): internal/indexer/indexer.go, internal/project/index.go, ...
 
-```
-> Create a session and remember I'm working on the login feature
-```
+## internal/session/session.go
 
-```
-> Get recent commits in this project
-```
-
----
-
-## Sample Responses
-
-### Search Results
-```
-Found 3 results for 'handleError':
-
-1. src/utils/errors.go
-   Error handling utilities
-2. src/api/middleware.go  
-   API error middleware
-3. src/db/connection.go
-   Database error handling
-```
-
-### Project Graph
-```
-Project structure (23 files):
-
-- cmd/server/main.go (Go)
-- internal/config/ (Go)
-- internal/mcp/ (Go)
-- internal/graph/ (Go)
-- internal/parser/ (Go)
-- package.json (JavaScript)
-- src/components/ (TypeScript)
-```
-
-### Semantic Search
-```
-Semantic search for: 'authentication'
-
-Found related concepts:
-  • authentication (category: security)
-    Related: authorization, jwt, security
-  • jwt (category: security)
-  • security (category: security)
-```
-
-### Session Management
-```
-Created session: 1742345234-a1b2c3d4
-Project: my-project
-Created at: 2024-03-18 10:34:56
-```
-
-```
-Added user message to session 1742345234-a1b2c3d4
-```
-
-### Git History
-```
-Recent 5 commits:
-
-a1b2c3d | alice | 2024-03-18
-  Add authentication feature
-
-d4e5f6a | bob | 2024-03-17
-  Fix login redirect
-
-7g8h9i0 | alice | 2024-03-17
-  Update user model
-
+```go
+package session
 ...
 ```
 
-### Token Optimization
+## internal/mcp/handlers.go
+
+```go
+// ... lines 416-440
+...
 ```
-Original: ~4500 tokens
-Optimized: ~3200 tokens
-Savings: 28.9%
+````
 
-[Optimized code...]
-```
+The whole session manager fits, so it is included in full. The handler file is too large, so only the regions around the matching lines are included.
 
----
-
-## Real-World Scenarios
-
-### Scenario 1: Understanding a New Codebase
+With an anchor file, the anchor comes first, followed by the files it imports and the files that import it:
 
 ```
-> What files are in this project?
-> Show me the dependency graph
-> Find files related to database
-> Summarize src/db/connection.go
+get_task_context(file_path: "internal/session/session.go")
 ```
 
-### Scenario 2: Continuing Previous Work
+## Finding code
+
+> "Where is session persistence handled?"
+
+`search_codebase` with `query: "session persistence"`:
 
 ```
-> Create a session
-> What was I working on last time?
-> Show conversation history
+Found 3 results for "session persistence":
+
+1. internal/session/session.go (struct Session, line 25)
+   25: type Session struct {
+   34: type SessionManager struct {
+   44: func NewSessionManager(projectPath string) (*SessionManager, error) {
+
+2. internal/mcp/handlers.go (function handleGetSession, line 448)
+   428: func handleCreateSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+   448: func handleGetSession(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+   472: func handleListSessions(_ context.Context, req mcp.CallToolRequest) (*mcp.CallToolResult, error) {
+...
 ```
 
-### Scenario 3: Finding Code
+Globs find files by name:
 
 ```
-> Find files related to authentication
-> Show me test files for auth
-> Get the related files for src/login.go
+search_codebase(query: "internal/**/*_test.go")
 ```
 
-### Scenario 4: Git Investigation
+For a topic rather than a name, `semantic_search` adds related terms. On a 2,500-file Go codebase, `query: "how is the cache evicted"` returned:
 
 ```
-> Show me recent commits
-> What changed in main.go?
-> Who wrote the most code?
+Semantic search for "how is the cache evicted" (concepts: cache):
+
+1. ristretto/cache.go (struct Cache, line 46)
+2. badger/table/table.go (method blockCacheKey, line 639)
+3. opencensus/trace/evictedqueue.go (struct evictedQueue, line 17)
+...
 ```
 
----
+## Following dependencies
 
-## Before vs After
+> "What depends on the session package?"
 
-| Task | Without Server | With Server |
-|------|-----------------|-------------|
-| Find auth files | `grep -r` manual search | `semantic_search("auth")` |
-| Understand codebase | Read files manually | `get_project_graph` |
-| Remember context | Can't | `create_session` |
-| Token usage | All files sent | Optimized -30% |
-| Find related tests | Manual discovery | `get_related_files` |
-| Git history | Check terminal separately | `get_commits` |
-| Monorepo | Manual exploration | `detect_monorepo` |
+`get_related_files` with `file_path: "internal/session/session.go"`:
 
----
+```
+Files related to internal/session/session.go (depth 2):
 
-## Testing the Server
+Depends on:
+  - internal/datadir/datadir.go (distance 1)
+  - internal/logger/logger.go (distance 1)
 
-```bash
-# Build
-go build -o codebase-brain ./cmd/server
-
-# Test stdio mode (should just start and wait for input)
-./codebase-brain
-
-# Test with index
-PROJECT_PATH=/your/project ./codebase-brain
-
-# Verbose
-VERBOSE=true ./codebase-brain
+Used by:
+  - internal/mcp/handlers.go (distance 1)
+  - internal/mcp/runtime.go (distance 1)
+  - cmd/ai-codebase-brain/main.go (distance 2)
 ```
 
----
+## Edits are picked up automatically
 
-## Debugging
+The assistant creates `store/cache.go` containing `func WarmCache()`, then searches for it right away. The new file is found without calling `index_project`, because each query first rescans files whose size or modification time changed. After the file is deleted, the same search no longer returns it. (This behavior is covered by `TestQueriesSeeFileChangesWithoutReindexing`.)
 
-### Check Index Status
-```
-> Index this project
-> Show me the project structure
-```
+## Reviewing changes
 
-### Check Sessions
+> "Show me what I've changed but not committed."
+
+`get_diff` with `to: "WORKTREE"` returns the unified diff of staged and unstaged changes against `HEAD`. Add `file_path` to narrow it:
+
 ```
-> List all sessions
-> Get conversation history for [session-id]
+get_diff(to: "WORKTREE", file_path: "internal/session")
 ```
 
-### Check Git
+> "What did the last merge bring in?"
+
+`get_changed_files` with `commit_hash: "HEAD"` compares a merge with its first parent:
+
 ```
-> Get git info
-> Show recent commits
+Files changed in HEAD (24):
+
+  added: .github/workflows/ci.yml
+  modified: API.md
+  ...
 ```
 
----
+## Checking a file for problems
 
-## Common Issues
+`detect_patterns` on `demo/sample.go` with `category: "security"`:
 
-| Issue | Solution |
-|-------|----------|
-| No search results | Run `index_project` first |
-| Session not found | Check session ID spelling |
-| Git not working | Verify .git directory exists |
-| Slow performance | Increase WORKERS |
+```
+Pattern detection for demo/sample.go:
+
+=== security (1) ===
+  [warning] line 8 HardcodedSecret: var apiKey = "sk-1234567890abcdefghijklmnop"
+```
+
+The files in `demo/` contain deliberate problems for trying out `analyze_code` and `detect_patterns`.
+
+## Keeping notes across sessions
+
+```
+create_session()
+  -> Created session: 1796241234-6f1c2a9b0d3e4f5a6b7c8d9e
+
+add_message(session_id: "1796241234-...", role: "user",
+            content: "Halfway through the login refactor; tokens still use the old format.")
+
+list_sessions()
+  -> - 1796241234-... | 1 messages | updated 2026-12-02 19:30
+       last user: Halfway through the login refactor; tokens still use the old format.
+```
+
+The session is on disk as soon as each call returns, so it survives restarts and crashes.
+
+## Index status
+
+`index_project` on the 2,500-file codebase, after the initial scan:
+
+```
+Indexed /home/me/big in 16ms
+
+Files in index: 2518
+Added: 0 | Updated: 0 | Removed: 0 | Unchanged: 2518
+Skipped: 3 (binary, minified, or larger than 1024 KiB)
+```
+
+`get_token_stats` reports the size of the indexed code and whether the index is persisted:
+
+```
+Indexed files: 2518
+Source size: 42230 KiB
+Estimated tokens (all files): ~10805131
+Languages: Go 2516, JavaScript 2
+...
+Persistence: on disk
+```

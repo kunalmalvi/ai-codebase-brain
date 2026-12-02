@@ -1,280 +1,197 @@
-# Codebase Brain - Setup Guide
+# Setup Guide
 
-This guide covers setting up Codebase Brain with various AI coding assistants.
+This guide connects AI Codebase Brain to an AI client and checks that it works. If you have not installed the binary yet, see [Install](README.md#install) in the README.
 
-## Prerequisites
+## 1. Find the binary path
+
+Clients start the server themselves, so they need its absolute path:
 
 ```bash
-# Install Go 1.23+
-go version
-
-# Clone and build the server
-git clone https://github.com/your-repo/codebase-brain.git
-cd codebase-brain
-go build -o codebase-brain ./cmd/server
+which ai-codebase-brain           # macOS / Linux
+where ai-codebase-brain           # Windows
 ```
 
----
+If you used `go install`, the binary is in `$(go env GOPATH)/bin`, usually `~/go/bin/ai-codebase-brain`.
 
-## AI Coder Setup
+Check it runs:
 
-### Claude Code / Claude Desktop
-
-#### Option 1: CLI (Recommended)
 ```bash
-# macOS/Linux
-claude mcp add --transport stdio /path/to/codebase-brain
-
-# Windows
-claude mcp add --transport stdio C:\path\to\codebase-brain.exe
+/path/to/ai-codebase-brain --version
 ```
 
-#### Option 2: Configuration File
-Add to `~/.claude/settings.json`:
+## 2. Decide how the server finds your project
+
+The server indexes one project per process. Choose one:
+
+- `--project /path/to/project` in the client's `args` (most reliable)
+- `PROJECT_PATH=/path/to/project` in the client's `env`
+- nothing, in which case the server indexes its working directory. Editors that start servers in the workspace folder (VS Code, Cursor with project config, Claude Code) work this way; Claude Desktop does not.
+
+For one config shared across projects, use the client's workspace variable when it has one (VS Code: `${workspaceFolder}`).
+
+## 3. Add the server to your client
+
+In each example, replace `/path/to/ai-codebase-brain` and `/path/to/project`.
+
+### Claude Code
+
+```bash
+claude mcp add --transport stdio codebase-brain -- /path/to/ai-codebase-brain --project /path/to/project
+```
+
+- `--scope project` stores the entry in `.mcp.json` in the repository, for the whole team.
+- `--scope user` makes it available in every project.
+- Check with `claude mcp list`, or `/mcp` inside a session.
+
+### Claude Desktop
+
+Edit `claude_desktop_config.json`, then fully quit and restart Claude Desktop:
+
+- macOS: `~/Library/Application Support/Claude/claude_desktop_config.json`
+- Windows: `%APPDATA%\Claude\claude_desktop_config.json`
 
 ```json
 {
   "mcpServers": {
     "codebase-brain": {
-      "command": "/path/to/codebase-brain",
-      "transport": "stdio"
+      "command": "/path/to/ai-codebase-brain",
+      "args": ["--project", "/path/to/project"]
     }
   }
 }
 ```
 
-#### Option 3: Project Config
-Add to `.claude.json` in your project:
-
-```json
-{
-  "mcpServers": {
-    "codebase-brain": {
-      "command": "./codebase-brain"
-    }
-  }
-}
-```
-
----
-
-### OpenCode
-
-Add to `~/.opencode/mcp.json`:
-
-```json
-{
-  "mcpServers": {
-    "codebase-brain": {
-      "command": "./codebase-brain",
-      "transport": "stdio"
-    }
-  }
-}
-```
-
-Or use the CLI:
-```bash
-opencode mcp add codebase-brain ./codebase-brain
-```
-
----
+On Windows, escape backslashes in JSON: `"C:\\Users\\me\\go\\bin\\ai-codebase-brain.exe"`.
 
 ### Cursor
 
-1. Open Settings (Cmd+, / Ctrl+,)
-2. Navigate to: Features → MCP
-3. Click "Add new server"
-4. Enter:
-   - Name: `codebase-brain`
-   - Command: `/path/to/codebase-brain`
-
----
-
-### Windsurf (Codeium)
-
-```bash
-# Using windsurf CLI
-windsurf mcp add --transport stdio /path/to/codebase-brain
-
-# Or via config
-# Add to ~/.windsurf/config.json
-{
-  "mcpServers": {
-    "codebase-brain": {
-      "command": "/path/to/codebase-brain",
-      "transport": "stdio"
-    }
-  }
-}
-```
-
----
-
-### Codex
-
-```bash
-codex mcp add codebase-brain /path/to/codebase-brain
-```
-
----
-
-### Zed Editor
-
-Add to `~/.zed/settings.json`:
+Project config `.cursor/mcp.json`, or global `~/.cursor/mcp.json`:
 
 ```json
 {
-  "mcp_servers": {
+  "mcpServers": {
     "codebase-brain": {
-      "command": "/path/to/codebase-brain"
+      "command": "/path/to/ai-codebase-brain",
+      "args": ["--project", "/path/to/project"]
     }
   }
 }
 ```
 
----
+Enable the server in Cursor's MCP settings and check its status there.
 
-### VS Code (with Copilot Chat)
+### VS Code (GitHub Copilot agent mode)
 
-> VS Code requires the "MCP extension" to use MCP servers. Several options:
-> - [Continue Extension](https://continue.dev) - Full AI coding assistant
-> - [MCP Quick Access](https://marketplace.visualstudio.com/items?itemName=some-publisher.mcp-quick-access)
-
-#### With Continue Extension
-1. Install Continue extension
-2. Add to `.continue/config.json`:
+Workspace config `.vscode/mcp.json`:
 
 ```json
 {
-  "models": [{
-    "provider": "openai",
-    "model": "gpt-4"
-  }],
-  "mcpServers": {
+  "servers": {
     "codebase-brain": {
-      "command": "/path/to/codebase-brain",
-      "args": []
+      "type": "stdio",
+      "command": "/path/to/ai-codebase-brain",
+      "args": ["--project", "${workspaceFolder}"]
     }
   }
 }
 ```
 
----
+Run **MCP: List Servers** from the Command Palette to start it and view its output.
 
-### JetBrains IDEs (IntelliJ, WebStorm, GoLand, etc.)
+### Windsurf
 
-1. Install the **MCP** plugin from JetBrains Marketplace
-2. Go to Settings → Tools → MCP Server
-3. Click "+" to add new server:
-   - Name: `codebase-brain`
-   - Command: `/path/to/codebase-brain`
+`~/.codeium/windsurf/mcp_config.json` (Windows: `%USERPROFILE%\.codeium\windsurf\mcp_config.json`):
 
----
+```json
+{
+  "mcpServers": {
+    "codebase-brain": {
+      "command": "/path/to/ai-codebase-brain",
+      "args": ["--project", "/path/to/project"]
+    }
+  }
+}
+```
 
-### Vapor / Devin
+### Zed
+
+In `settings.json`:
+
+```json
+{
+  "context_servers": {
+    "codebase-brain": {
+      "source": "custom",
+      "command": "/path/to/ai-codebase-brain",
+      "args": ["--project", "/path/to/project"]
+    }
+  }
+}
+```
+
+Older Zed releases use `"command": { "path": "/path/to/ai-codebase-brain", "args": [...] }`.
+
+### OpenAI Codex CLI
 
 ```bash
-# Check specific CLI docs for your AI coder
-vapor mcp add codebase-brain /path/to/codebase-brain
+codex mcp add codebase-brain -- /path/to/ai-codebase-brain --project /path/to/project
 ```
 
----
+Or in `~/.codex/config.toml`:
 
-## Configuration
+```toml
+[mcp_servers.codebase-brain]
+command = "/path/to/ai-codebase-brain"
+args = ["--project", "/path/to/project"]
+```
 
-### Set Project Path
+### JetBrains IDEs, Continue, Cline, and other clients
+
+Any client that launches stdio MCP servers works. Configure:
+
+- **command**: `/path/to/ai-codebase-brain`
+- **args**: `["--project", "/path/to/project"]`
+- optional **env**: `{"WATCH": "true"}` or any variable from [Configuration](README.md#configuration)
+
+## 4. Optional settings
+
+Add these to `args` (or the equivalent environment variables to `env`):
+
+| Setting | When to use it |
+|---------|----------------|
+| `--watch` | Keep the index updated from file events between queries |
+| `--refresh-interval off` with `--watch` | Very large repositories where a rescan before each query is too slow |
+| `--verbose` | Debug logging (to stderr; most clients show it in the server log) |
+| `--config /path/config.yaml` | Keep settings in a file |
+
+## 5. Verify
+
+Ask the assistant something only the server can answer:
+
+- "Use get_token_stats to tell me how many files are indexed."
+- "Use get_task_context to gather the code for <a real task in your project>."
+- "Search the codebase for <a function name you know>."
+
+To test without a client:
 
 ```bash
-# Environment variable
-export PROJECT_PATH=/your/project
-
-# Windows
-$env:PROJECT_PATH = "C:\your\project"
+printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"cli","version":"1"}}}' \
+  | /path/to/ai-codebase-brain --project /path/to/project
 ```
 
-### Enable Features
-
-```bash
-# File watching (auto-reindex on changes)
-export WATCH=true
-
-# Debug logging
-export VERBOSE=true
-
-# Workers for parallel processing
-export WORKERS=8
-```
-
-### Config File
-
-Create `config.yaml` in the same directory as the server:
-
-```yaml
-project_path: /path/to/your/project
-watch: true
-verbose: false
-workers: 4
-port: 8080
-```
-
----
-
-## Verify Installation
-
-### Test the Server
-
-```bash
-# Run directly to verify it starts
-./codebase-brain
-
-# Or with debug output
-./codebase-brain --verbose
-```
-
-### Test from AI Coder
-
-Ask your AI coder:
-
-```
-> What files are in my project?
-> Show me the project structure
-> Find files related to authentication
-> Create a session and remember I'm working on the login feature
-```
-
----
+You should see one JSON line containing `"serverInfo":{"name":"AI Codebase Brain"`. Startup logs appear on stderr.
 
 ## Troubleshooting
 
-### Connection Issues
+| Problem | What to check |
+|---------|---------------|
+| Server never connects | Use the absolute binary path. Run the command from your config in a terminal with `--verbose` to see the error. On macOS, a downloaded binary may need `xattr -d com.apple.quarantine /path/to/ai-codebase-brain`. |
+| `cannot access PROJECT_PATH` | The project path does not exist or is not a directory. Use an absolute path. |
+| Wrong files in results | The server is indexing a different directory. Set `--project` explicitly. |
+| "no supported source files" | Only Go, JavaScript, TypeScript, Python, and Rust are indexed, and git-ignored files are excluded. |
+| "persistent index unavailable" in the log | Another server process has this project open. Results are still correct; this process keeps its index in memory. |
+| "Git tools are unavailable" | The project is not in a Git repository, or `git` is not on the `PATH` the client passes to the server. |
+| "not watching some directories" | The OS file-watch limit was reached. Results stay correct because queries rescan. On Linux, raise `fs.inotify.max_user_watches`. |
+| Stale results with `--refresh-interval off` | That setting relies on `--watch`. Turn watching on, or use a positive interval. |
 
-| Error | Solution |
-|-------|----------|
-| Server not responding | Verify the binary is executable: `chmod +x codebase-brain` |
-| Path not found | Use absolute path instead of relative path |
-| Permission denied | Check file permissions |
-
-### Tool Issues
-
-| Error | Solution |
-|-------|----------|
-| No results found | Run `index_project` first to build the index |
-| Session not found | Check session ID is correct |
-| Git tools not working | Verify project is a git repository |
-
-### Performance Issues
-
-| Issue | Solution |
-|-------|----------|
-| Slow indexing | Increase workers: `export WORKERS=8` |
-| High memory | Project may be too large for indexing |
-| Slow search | Re-index: `index_project` |
-
----
-
-## Next Steps
-
-- See [README.md](README.md) for feature overview
-- See [API.md](API.md) for complete tool documentation
-- See [BUILD.md](BUILD.md) for build instructions
+To reset everything for a project, stop the server and delete `<project>/.ai-coder-context`. Sessions are stored there too, so back them up first if you need them.
