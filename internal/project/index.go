@@ -191,7 +191,11 @@ func (i *Index) lock() (func(), error) {
 			_ = file.Close()
 			return func() { _ = os.Remove(i.lockPath) }, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
+		// On Windows, creating a file that another process is deleting fails
+		// with "Access is denied" rather than "file exists"; both mean the
+		// lock is busy.
+		busy := errors.Is(err, os.ErrExist) || errors.Is(err, os.ErrPermission)
+		if !busy {
 			return nil, fmt.Errorf("failed to lock project history: %w", err)
 		}
 		if info, statErr := os.Stat(i.lockPath); statErr == nil && time.Since(info.ModTime()) > staleLock {
@@ -199,7 +203,7 @@ func (i *Index) lock() (func(), error) {
 			continue
 		}
 		if time.Now().After(deadline) {
-			return nil, fmt.Errorf("timed out waiting for the project history lock %s", i.lockPath)
+			return nil, fmt.Errorf("timed out waiting for the project history lock %s: %w", i.lockPath, err)
 		}
 		time.Sleep(25 * time.Millisecond)
 	}
@@ -263,7 +267,20 @@ func (i *Index) write(projects map[string]*Project) error {
 	if err := os.Chmod(tempName, 0o600); err != nil {
 		return err
 	}
-	return os.Rename(tempName, i.filePath)
+	return renameWithRetry(tempName, i.filePath)
+}
+
+// renameWithRetry replaces dst atomically. Windows refuses to replace a file
+// that another process has open, so transient failures are retried briefly.
+func renameWithRetry(src, dst string) error {
+	var err error
+	for attempt := 0; attempt < 40; attempt++ {
+		if err = os.Rename(src, dst); err == nil {
+			return nil
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
+	return err
 }
 
 func values(projects map[string]*Project) []Project {

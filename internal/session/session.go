@@ -217,7 +217,15 @@ func (m *SessionManager) saveSession(session *Session) error {
 	if err := temp.Close(); err != nil {
 		return err
 	}
-	return os.Rename(tempName, filePath)
+	// Windows refuses to replace a file another process has open (for
+	// example a second server loading sessions), so retry briefly.
+	for attempt := 0; ; attempt++ {
+		err = os.Rename(tempName, filePath)
+		if err == nil || attempt >= 40 {
+			return err
+		}
+		time.Sleep(25 * time.Millisecond)
+	}
 }
 
 func (m *SessionManager) loadSessions() {
