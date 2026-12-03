@@ -356,7 +356,7 @@ Other flags: `--version`, `--list-tools`, and `--help`.
 
 Directories are created with owner-only permissions. Delete `.ai-codebase-brain` at any time; the index is rebuilt on the next start.
 
-Versions before 1.2 used a folder named `.ai-coder-context`. On startup, the server renames it to `.ai-codebase-brain`, so the existing index and sessions carry over. If the rename is not possible (for example, on Windows while an older server still has the folder open), the server keeps using the old folder and logs a warning.
+Versions before 1.2 used a folder named `.ai-coder-context`. On startup, the server renames it to `.ai-codebase-brain`, so the existing index and sessions carry over. If an older server is still running on the same project, the folder is used where it is and renamed on a later start, so the older server keeps working.
 
 **Safety measures:**
 
@@ -466,4 +466,4 @@ internal/
 
 ## License
 
-MIT
+[MIT](LICENSE)

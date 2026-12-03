@@ -25,9 +25,10 @@ const gitignoreContent = "# Created by ai-codebase-brain. Holds the local index 
 var migrateMu sync.Mutex
 
 // Path returns the data directory for a project without creating it. When
-// only a legacy directory exists, Path moves it to the current name. If the
-// move fails (for example, on Windows while an older server version still has
-// files open in it), Path returns the legacy directory so no data is lost.
+// only a legacy directory exists, Path moves it to the current name. If
+// another server is using the legacy directory, or the move fails, Path
+// returns the legacy directory so nothing breaks and no data is lost; the
+// move happens on a later start.
 func Path(projectPath string) string {
 	migrateMu.Lock()
 	defer migrateMu.Unlock()
@@ -39,6 +40,12 @@ func Path(projectPath string) string {
 		legacy := filepath.Join(projectPath, legacyName)
 		if !isDir(legacy) {
 			continue
+		}
+		// Moving the folder while an older server is running would break
+		// that server's writes, so wait until it has stopped.
+		if indexInUse(filepath.Join(legacy, "index")) {
+			logger.Info("%s is in use by another server; using it in place until that server stops", legacy)
+			return legacy
 		}
 		err := os.Rename(legacy, current)
 		if err == nil {

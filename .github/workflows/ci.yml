@@ -49,3 +49,26 @@ jobs:
           go build -o brain ./cmd/ai-codebase-brain
           ./brain --version
           test "$(./brain --list-tools | wc -l | tr -d ' ')" = "31"
+
+  # Checks that the install command in the README works for the pushed commit.
+  go-install:
+    name: go install
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: '1.23'
+          cache: false
+
+      - name: Install with go install
+        env:
+          # Fetch this module straight from GitHub (the public proxy may not
+          # have the commit yet); dependencies still come from the proxy.
+          GONOPROXY: github.com/kunalmalvi/ai-codebase-brain
+          GONOSUMDB: github.com/kunalmalvi/ai-codebase-brain
+        run: |
+          go install github.com/kunalmalvi/ai-codebase-brain/cmd/ai-codebase-brain@${{ github.sha }}
+          "$(go env GOPATH)/bin/ai-codebase-brain" --version
+          test "$("$(go env GOPATH)/bin/ai-codebase-brain" --list-tools | wc -l)" = "31"
