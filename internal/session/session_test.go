@@ -6,6 +6,8 @@ import (
 	"strings"
 	"sync"
 	"testing"
+
+	"github.com/kunalmalvi/ai-codebase-brain/internal/datadir"
 )
 
 func TestSessionsPersistAcrossRestart(t *testing.T) {
@@ -137,7 +139,7 @@ func TestDataDirectoryIsGitignored(t *testing.T) {
 	if _, err := NewSessionManager(root); err != nil {
 		t.Fatal(err)
 	}
-	data, err := os.ReadFile(filepath.Join(root, ".ai-coder-context", ".gitignore"))
+	data, err := os.ReadFile(filepath.Join(root, datadir.Name, ".gitignore"))
 	if err != nil || !strings.Contains(string(data), "*") {
 		t.Fatalf("expected a .gitignore that ignores everything, got %q, %v", data, err)
 	}

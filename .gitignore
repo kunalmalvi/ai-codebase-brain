@@ -34,6 +34,8 @@ Thumbs.db
 /dist/
 
 # Local index and sessions created when the server indexes this repository
+.ai-codebase-brain/
+# Same data under the name used before version 1.2
 .ai-coder-context/
 
 # Config with secrets

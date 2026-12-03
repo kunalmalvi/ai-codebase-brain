@@ -52,8 +52,8 @@ AI client (Claude Code, Cursor, VS Code, ...)
 |    ranking:  BM25-style scoring over paths, symbols, content   |
 |                                                                |
 |  Storage (inside the project, git-ignored)                     |
-|    .ai-coder-context/index      persisted graph (BadgerDB)     |
-|    .ai-coder-context/sessions   one JSON file per session      |
+|    .ai-codebase-brain/index      persisted graph (BadgerDB)     |
+|    .ai-codebase-brain/sessions   one JSON file per session      |
 +----------------------------------------------------------------+
 ```
 
@@ -349,12 +349,14 @@ Other flags: `--version`, `--list-tools`, and `--help`.
 
 | Location | Contents |
 |----------|----------|
-| `<project>/.ai-coder-context/index/` | The persisted index, which includes a copy of each indexed source file |
-| `<project>/.ai-coder-context/sessions/` | One JSON file per session, containing the messages you stored |
-| `<project>/.ai-coder-context/.gitignore` | Created automatically; ignores the whole directory so it is never committed |
+| `<project>/.ai-codebase-brain/index/` | The persisted index, which includes a copy of each indexed source file |
+| `<project>/.ai-codebase-brain/sessions/` | One JSON file per session, containing the messages you stored |
+| `<project>/.ai-codebase-brain/.gitignore` | Created automatically; ignores the whole directory so it is never committed |
 | User config directory, `ai-codebase-brain/projects.json` | Cross-project history: project paths, languages, session counts, and notes. Linux: `~/.config/ai-codebase-brain`; macOS: `~/Library/Application Support/ai-codebase-brain`; Windows: `%AppData%\ai-codebase-brain` |
 
-Directories are created with owner-only permissions. Delete `.ai-coder-context` at any time; the index is rebuilt on the next start.
+Directories are created with owner-only permissions. Delete `.ai-codebase-brain` at any time; the index is rebuilt on the next start.
+
+Versions before 1.2 used a folder named `.ai-coder-context`. On startup, the server renames it to `.ai-codebase-brain`, so the existing index and sessions carry over. If the rename is not possible (for example, on Windows while an older server still has the folder open), the server keeps using the old folder and logs a warning.
 
 **Safety measures:**
 
@@ -364,7 +366,7 @@ Directories are created with owner-only permissions. Delete `.ai-coder-context` 
 - Responses are capped (about 100,000 characters, diffs at 60,000; `get_task_context` is bounded by its token budget) so one call cannot flood the assistant's context.
 - A crash inside one tool is reported as an error for that call; the server keeps running.
 
-The index contains your source code, and sessions contain whatever you store in them. Treat `.ai-coder-context` like the repository itself.
+The index contains your source code, and sessions contain whatever you store in them. Treat `.ai-codebase-brain` like the repository itself.
 
 ## Language support
 

@@ -10,9 +10,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/dgraph-io/badger/v4"
 	"github.com/kunalmalvi/ai-codebase-brain/internal/datadir"
 	"github.com/kunalmalvi/ai-codebase-brain/internal/graph"
-	"github.com/dgraph-io/badger/v4"
 )
 
 const (

@@ -95,7 +95,7 @@ ENTRYPOINT ["ai-codebase-brain"]
 
 ```bash
 docker build -t ai-codebase-brain .
-docker run --rm -i -v "$PWD:/project" -e HISTORY_DIR=/project/.ai-coder-context/history \
+docker run --rm -i -v "$PWD:/project" -e HISTORY_DIR=/project/.ai-codebase-brain/history \
   ai-codebase-brain --project /project
 ```
 

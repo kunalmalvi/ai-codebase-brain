@@ -8,9 +8,9 @@ import (
 	"sync"
 	"time"
 
+	"github.com/fsnotify/fsnotify"
 	"github.com/kunalmalvi/ai-codebase-brain/internal/indexer"
 	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
-	"github.com/fsnotify/fsnotify"
 )
 
 const debounceInterval = 300 * time.Millisecond
