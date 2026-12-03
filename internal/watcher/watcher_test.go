@@ -66,7 +66,7 @@ func TestIgnoreRulesAreRelativeToRoot(t *testing.T) {
 	if shouldIgnore("/home/build/app", "/home/build/app/src/main.go") {
 		t.Fatal("an ancestor directory name must not hide project files")
 	}
-	for _, ignored := range []string{".git/HEAD", ".ai-coder-context/index/x", "node_modules/a/b.js"} {
+	for _, ignored := range []string{".git/HEAD", ".ai-codebase-brain/index/x", ".ai-coder-context/index/x", "node_modules/a/b.js"} {
 		if !shouldIgnore("/repo", "/repo/"+ignored) {
 			t.Fatalf("%s must be ignored", ignored)
 		}

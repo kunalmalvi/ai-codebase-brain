@@ -1,21 +1,58 @@
-// Package datadir owns the per-project data directory (.ai-coder-context).
+// Package datadir owns the per-project data directory (.ai-codebase-brain).
 package datadir
 
 import (
 	"errors"
 	"os"
 	"path/filepath"
+	"sync"
+
+	"github.com/kunalmalvi/ai-codebase-brain/internal/logger"
 )
 
 // Name is the directory created inside each indexed project.
-const Name = ".ai-coder-context"
+const Name = ".ai-codebase-brain"
+
+// LegacyNames are directory names used by earlier versions. An existing
+// legacy directory is renamed to Name the first time the server starts.
+var LegacyNames = []string{".ai-coder-context"}
 
 const gitignoreContent = "# Created by ai-codebase-brain. Holds the local index and session\n" +
 	"# history, which include copies of source code and conversation text.\n*\n"
 
-// Path returns the data directory for a project without creating it.
+// migrateMu serializes migration within one process. Across processes,
+// rename is atomic: one process wins and the others see the new directory.
+var migrateMu sync.Mutex
+
+// Path returns the data directory for a project without creating it. When
+// only a legacy directory exists, Path moves it to the current name. If the
+// move fails (for example, on Windows while an older server version still has
+// files open in it), Path returns the legacy directory so no data is lost.
 func Path(projectPath string) string {
-	return filepath.Join(projectPath, Name)
+	migrateMu.Lock()
+	defer migrateMu.Unlock()
+	current := filepath.Join(projectPath, Name)
+	if isDir(current) {
+		return current
+	}
+	for _, legacyName := range LegacyNames {
+		legacy := filepath.Join(projectPath, legacyName)
+		if !isDir(legacy) {
+			continue
+		}
+		err := os.Rename(legacy, current)
+		if err == nil {
+			logger.Info("moved %s to %s", legacy, current)
+			return current
+		}
+		// Another process may have moved it first.
+		if isDir(current) {
+			return current
+		}
+		logger.Warn("could not move %s to %s (%v); using the old location", legacy, current, err)
+		return legacy
+	}
+	return current
 }
 
 // Ensure creates the data directory (and an optional subdirectory) with
@@ -40,4 +77,9 @@ func Ensure(projectPath string, sub ...string) (string, error) {
 		return "", err
 	}
 	return dir, nil
+}
+
+func isDir(path string) bool {
+	info, err := os.Stat(path)
+	return err == nil && info.IsDir()
 }

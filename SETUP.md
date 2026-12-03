@@ -194,4 +194,4 @@ You should see one JSON line containing `"serverInfo":{"name":"AI Codebase Brain
 | "not watching some directories" | The OS file-watch limit was reached. Results stay correct because queries rescan. On Linux, raise `fs.inotify.max_user_watches`. |
 | Stale results with `--refresh-interval off` | That setting relies on `--watch`. Turn watching on, or use a positive interval. |
 
-To reset everything for a project, stop the server and delete `<project>/.ai-coder-context`. Sessions are stored there too, so back them up first if you need them.
+To reset everything for a project, stop the server and delete `<project>/.ai-codebase-brain`. Sessions are stored there too, so back them up first if you need them.

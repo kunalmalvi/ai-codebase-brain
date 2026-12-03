@@ -282,7 +282,7 @@ Lists each file as `added`, `modified`, `deleted`, `renamed`, `copied`, or `type
 
 ## Sessions
 
-Sessions are stored in `<project>/.ai-coder-context/sessions/`, one JSON file each, written atomically. A session exists on disk as soon as `create_session` returns, and each message is on disk before `add_message` returns.
+Sessions are stored in `<project>/.ai-codebase-brain/sessions/`, one JSON file each, written atomically. A session exists on disk as soon as `create_session` returns, and each message is on disk before `add_message` returns.
 
 ### create_session
 

@@ -98,11 +98,11 @@ Scoring runs in parallel across CPUs. Globs (`*.go`, `src/**/x.ts`) bypass scori
 
 `internal/graph` stores one node per file (path, language, imports, exports, symbols, content, hash, size, mtime) and the resolved dependency edges. All accessors take a read lock and return copies.
 
-`internal/storage` persists the graph in BadgerDB under `<project>/.ai-coder-context/index`, with small memtables and caches to keep memory low. Each save writes every file as a compressed value under a new generation prefix, then switches a manifest key to that generation in one transaction, then deletes old generations. A crash mid-save leaves the previous generation readable. `storage.Open` returns in-memory storage, plus the error, when Badger cannot be opened; the usual cause is another process holding the lock.
+`internal/storage` persists the graph in BadgerDB under `<project>/.ai-codebase-brain/index`, with small memtables and caches to keep memory low. Each save writes every file as a compressed value under a new generation prefix, then switches a manifest key to that generation in one transaction, then deletes old generations. A crash mid-save leaves the previous generation readable. `storage.Open` returns in-memory storage, plus the error, when Badger cannot be opened; the usual cause is another process holding the lock.
 
 ## Sessions and history
 
-`internal/session` keeps sessions in memory and writes each change to `<project>/.ai-coder-context/sessions/<id>.json` through a temporary file, `fsync`, and rename. IDs are a timestamp plus 96 random bits. Files whose names do not match their IDs, and files that fail to decode, are skipped at load time.
+`internal/session` keeps sessions in memory and writes each change to `<project>/.ai-codebase-brain/sessions/<id>.json` through a temporary file, `fsync`, and rename. IDs are a timestamp plus 96 random bits. Files whose names do not match their IDs, and files that fail to decode, are skipped at load time.
 
 `internal/project` stores cross-project history in `projects.json` in the user config directory. Each update takes a lock file (created with `O_EXCL`; locks older than 15 seconds are treated as abandoned), re-reads the file, applies the change, and replaces the file atomically. Several server processes can therefore update it without losing writes.
 
